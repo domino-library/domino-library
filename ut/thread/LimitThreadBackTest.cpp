@@ -671,6 +671,10 @@ TYPED_TEST(LimitThreadBackTest, zeroBuf_meansMaxBuf_admittedStrandQueues)
     EXPECT_EQ(1u, limiter.nBuf());
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)))
+        << "REQ: the same strand accepts another task after the queue has run";
+    mainJoinAll(limiter);
+    EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_);
 }
 
 TYPED_TEST(LimitThreadBackTest, zeroInFlight_stillAccepts)
@@ -682,6 +686,25 @@ TYPED_TEST(LimitThreadBackTest, zeroInFlight_stillAccepts)
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
+}
+
+// A null entry does not run and does not take the caller's object. A throwing callback is caught.
+TYPED_TEST(LimitThreadBackTest, nullEntry_keepsArg_throwIsCaught)
+{
+    LimitThreadBack<TypeParam> limiter(1);
+    auto strand = limiter.tryStartStrand();
+    ASSERT_FALSE(strand.invalid());
+    using Entry = SafePtrOver<void>(*)(SafePtrOver<int>);
+    Entry nullEntry = nullptr;
+    auto kept = make_over<int>(3);
+    bool called = false;
+    EXPECT_TRUE(strand.newTaskOK(nullEntry, [&](SafePtr<void> ret) {
+        EXPECT_FALSE(ret);
+        called = true;
+        throw 1;
+    }, std::move(kept)));
+    EXPECT_TRUE(called);
+    EXPECT_TRUE(kept);
 }
 
 static_assert(!std::is_copy_constructible_v<Strand>);

@@ -51,9 +51,12 @@ jobs:
 
     # fair-sched: default lets the thread that just ran keep the CPU, so a logger can starve its peer
     # LoadTest: one ~70k-event graph per case. valgrind -O0 with HID does not finish it here.
-    # soak.sh still runs it.
     - name: ut
       run: SLICE=always-malloc G_DEBUG=gc-friendly valgrind -v --tool=memcheck --fair-sched=yes --leak-check=full --num-callers=40 --log-file=build-cov/cov.valgrind.log --error-exitcode=6 ./build-cov/ut_exe --gtest_brief=1 --gtest_filter=-LoadTest*
+
+    # Same coverage build, no valgrind. gcda merges with the run above.
+    - name: loadtest coverage
+      run: ./build-cov/ut_exe --gtest_brief=1 --gtest_filter=LoadTest*
 
     - name: install gcovr
       run: pip install gcovr

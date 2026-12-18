@@ -43,7 +43,7 @@ TEST(SafePtrOverTest, payload_is_the_call)
     EXPECT_TRUE(canConstructSafePtrOver<Msg>::value);
     auto msg = make_over<Msg>();
     ASSERT_TRUE(msg);
-    EXPECT_EQ(1, msg.get()->uid);
+    EXPECT_EQ(1, msg->uid);
 
     struct Self : std::enable_shared_from_this<Self> { int v_ = 1; };
     static_assert(!canConstructSafePtrOver<Self>::value);
