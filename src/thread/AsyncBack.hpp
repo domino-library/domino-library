@@ -37,7 +37,7 @@
 //
 // - Use-safe: yes with condition:
 //   . not support TOO many threads (used-up thread resource; impossible in most/normal cases)
-//     . not limit usr to create more async than MAX_ASYNC, but usr cover the safety (like std lib)
+//     . does not cap how many async tasks are in flight; LimitThreadBack does that
 //   . lower performance than eg thread pool (but simpler impl than thread pool)
 //   . no duty to any unsafe behavior of MT_SafeThEntryFN & UsrBackFN
 // - MT safe:
@@ -65,18 +65,19 @@ struct MT_AsyncTaskInfo {
 class AsyncBack : public ThreadBack
 {
 public:
-    // @param aMaxAsync: max threads; 0 -> MAX_ASYNC (warning)
-    explicit AsyncBack(size_t aMaxAsync = MAX_ASYNC) noexcept(false);
+    // @param aReserve: fut_backFN_S_ capacity. 0(warning, then to RESERVE_ASYNC)
+    explicit AsyncBack(size_t aReserve = RESERVE_ASYNC) noexcept(false);
     ~AsyncBack() noexcept;
 
     using ThreadBack::newTaskOK;  // fn, back, args...
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
-    [[nodiscard]] size_t nFut() const noexcept override { return fut_backFN_S_.size(); }
+    [[nodiscard]] size_t nFut() const noexcept override;
 
+protected:
+    void newTask_(MT_SafeThEntryFN, UsrBackFN, UniLog& = UniLog::defaultUniLog_) noexcept override;
 private:
-    [[nodiscard]] bool newTaskOK_(MT_SafeThEntryFN, UsrBackFN, UniLog& = UniLog::defaultUniLog_) noexcept override;
     static SafePtrOver<void> mt_thMain_(MT_SafeThEntryFN, std::atomic<size_t>&) noexcept;  // runs in new thread
-    static constexpr size_t  MAX_ASYNC = 100;  // rational default; stack costs 100*8M=800M
+    static constexpr size_t  RESERVE_ASYNC = 100;  // default capacity; not an in-flight cap
 
     // mt_nDoneFut_ BEFORE fut_backFN_S_: ~future joins the worker, which may still touch the count
     std::atomic<size_t> mt_nDoneFut_ = 0;
@@ -110,6 +111,7 @@ public:
 // 2026-04-09  CSZ       - can limit max async
 // 2026-10-13  CSZ       - enhance & unify dtor
 // 2026-10-14  CSZ       - futures and hdlDoneFut live here, not in ThreadBack
+// 2026-11-23  CSZ       4)focus on unlimited resource; mv limited to LimitThreadBack
 // ***********************************************************************************************
 // - Q&A:
 //   . MT_/mt_ prefix

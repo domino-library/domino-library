@@ -14,9 +14,6 @@ namespace rlib
 alignas(64) MT_Notifier mt_g_notifMainTH;
 
 // ***********************************************************************************************
-// - better than in hpp: avoid multi-copy in diff cpp/lib
-// - c++ not support common way to get physical main thread id
-//   * but logical main thread is better than physical, eg in some framework that spawn a thread as "main"
 std::thread::id mt_getMainTH() noexcept
 {
     static const auto s_mainTH = []

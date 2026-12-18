@@ -28,19 +28,6 @@ inline std::atomic<bool> g_tbCanEnd{false};
 inline std::atomic<int>  g_tbStep{0};
 
 // ***********************************************************************************************
-// - construct with maxInFlight=2 (must be a template so if-constexpr discards the
-//   wrong-type branch; macro-expanded fixtures are non-template, where both branches must compile)
-//   AsyncBack: max async tasks. ThPoolBack: 1 thread, maxTaskQ=2.
-template<class T>
-std::unique_ptr<T> mkBack_maxInFlight2()
-{
-    if constexpr (std::is_same_v<T, ThPoolBack>)
-        return std::make_unique<T>(1, 2);
-    else
-        return std::make_unique<T>(2);
-}
-
-// ***********************************************************************************************
 inline void drainDoneFut(ThreadBack& back)
 {
     // nFut()==0: done. handled some: try again now. handled 0: sleep until ping.
@@ -255,66 +242,6 @@ TEST_F(THREAD_BACK_TEST, emptyThreadList_ok)
     size_t nHandled = threadBack_.hdlDoneFut();
     EXPECT_EQ(0u, nHandled);
 }
-TEST_F(THREAD_BACK_TEST, submit_wrongThread_rejected)
-{
-    bool wrongThreadNewOK = true;
-    bool wrongThreadLimitOK = true;
-    std::async(std::launch::async, [&]()
-    {
-        wrongThreadNewOK = threadBack_.newTaskOK(
-            [] { return make_over<bool>(true); },
-            [](SafePtr<void>) {});
-        wrongThreadLimitOK = threadBack_.limitNewTaskOK(
-            [] { return make_over<bool>(true); },
-            [](SafePtr<void>) {});
-    }).get();
-
-    EXPECT_FALSE(wrongThreadNewOK) << "REQ: reject wrong-thread newTaskOK()";
-    EXPECT_FALSE(wrongThreadLimitOK) << "REQ: reject wrong-thread limitNewTaskOK()";
-    EXPECT_EQ(0u, threadBack_.nFut()) << "REQ: no wrong-thread task saved";
-}
-TEST_F(THREAD_BACK_TEST, own_wrongThread_keepsCallerPtr)
-{
-    auto in = make_over<int>(5);
-    bool newOK = true;
-    bool limitOK = true;
-    std::async(std::launch::async, [&]()
-    {
-        newOK = threadBack_.newTaskOK(
-            [](SafePtrOver<int>) -> SafePtrOver<void> { return {}; },
-            [](SafePtr<void>) {},
-            std::move(in));
-        limitOK = threadBack_.limitNewTaskOK(
-            [](SafePtrOver<int>) -> SafePtrOver<void> { return {}; },
-            [](SafePtr<void>) {},
-            std::move(in));
-    }).get();
-
-    EXPECT_FALSE(newOK) << "REQ: reject wrong-thread newTaskOK()";
-    EXPECT_FALSE(limitOK) << "REQ: reject wrong-thread limitNewTaskOK()";
-    EXPECT_TRUE(in) << "REQ: wrong thread does not take aIn";
-    EXPECT_EQ(0u, threadBack_.nFut());
-}
-TEST_F(THREAD_BACK_TEST, hdlDoneFut_wrongThread_rejected)
-{
-    std::atomic<int> nBack{0};
-    ASSERT_TRUE(threadBack_.newTaskOK(
-        [] { return make_over<bool>(true); },
-        [&nBack](SafePtr<void>) { ++nBack; }));
-    threadBack_.waitAllFut_forUt();
-
-    const auto wrongThreadHandled = std::async(std::launch::async, [&]()
-    {
-        return threadBack_.hdlDoneFut();
-    }).get();
-
-    EXPECT_EQ(0u, wrongThreadHandled) << "REQ: reject wrong-thread hdlDoneFut()";
-    EXPECT_EQ(0, nBack.load()) << "REQ: callback remains on main thread";
-    EXPECT_EQ(1u, threadBack_.nFut()) << "REQ: wrong-thread call keeps completed task";
-
-    EXPECT_EQ(1u, threadBack_.hdlDoneFut()) << "REQ: main thread handles completed task";
-    EXPECT_EQ(1, nBack.load());
-}
 TEST_F(THREAD_BACK_TEST, invalid_msgSelf_entryFN_backFN)
 {
     auto kept = getMsgSelf();
@@ -502,27 +429,6 @@ TEST_F(THREAD_BACK_TEST, maxThread_exceed_default)
     while (inst.hdlDoneFut() == 0)
         timedwait();
 }
-TEST_F(THREAD_BACK_TEST, limitMax_stays_at_constructMax_evenAfter_nonLimit_grow)
-{
-    // construct with maxInFlight=2 (AsyncBack: max async tasks; ThPoolBack: maxTaskQ)
-    auto back = mkBack_maxInFlight2<THREAD_BACK_TYPE>();
-
-    // non-limit newTaskOK may pass the construct max; limitNewTaskOK must still use that max
-    for (int i = 0; i < 3; ++i)
-        EXPECT_TRUE(back->newTaskOK(
-            [] { return make_over<bool>(true); },
-            [](SafePtr<void>) {}
-        )) << "REQ: non-limit newTaskOK allows exceeding max";
-    EXPECT_EQ(3u, back->nFut()) << "REQ: 3 saved, past construct max";
-
-    // REQ: limit must still honor construct max=2, NOT the grown vector capacity
-    EXPECT_FALSE(back->limitNewTaskOK(
-        [] { return make_over<bool>(true); },
-        [](SafePtr<void>) {}
-    )) << "REQ: reject since nFut(3) >= constructMax(2)";
-
-    drainDoneFut(*back);
-}
 TEST_F(THREAD_BACK_TEST, dtor_discards_ready_backFN)
 {
     std::atomic<int> nBack{0};
@@ -578,33 +484,6 @@ TEST_F(THREAD_BACK_TEST, hdlDoneFut_doesNotDrain_taskSubmittedByBackFN)
     EXPECT_EQ(1u, nHandled);
     EXPECT_EQ(7, nested.load()) << "REQ: the next call runs the nested backFN";
 }
-// Slot is freed before backFN. At the construct max, limitNewTaskOK from the callback still accepts.
-TEST_F(THREAD_BACK_TEST, limitNewTaskOK_fromBackFN_seesFreedSlot)
-{
-    auto back = mkBack_maxInFlight2<THREAD_BACK_TYPE>();
-    std::atomic<int> nAccepted{0};
-    std::atomic<int> nNestedRan{0};
-    for (int i = 0; i < 2; ++i)
-    {
-        EXPECT_TRUE(back->limitNewTaskOK(
-            [] { return make_over<bool>(true); },
-            [&](SafePtr<void>)
-            {
-                if (back->limitNewTaskOK(
-                    [] { return make_over<bool>(true); },
-                    [&](SafePtr<void>) { nNestedRan += 1; }
-                ))
-                    nAccepted += 1;
-            }
-        )) << "REQ: fill to construct max";
-    }
-    back->waitAllFut_forUt();
-    EXPECT_EQ(2u, back->hdlDoneFut()) << "REQ: both fillers are handled, nested tasks are not";
-    EXPECT_EQ(2, nAccepted.load()) << "REQ: each backFN saw its slot already freed";
-    EXPECT_EQ(2u, back->nFut()) << "REQ: the two accepted tasks are still in flight";
-    drainDoneFut(*back);
-    EXPECT_EQ(2, nNestedRan.load()) << "REQ: accepted tasks ran";
-}
 // The old entry `[&local]{ local = 1; }` compiled and the worker wrote caller's local.
 // A capture is not a function pointer, so newTaskOK rejects it. Worker data is a SafePtrOver.
 TEST_F(THREAD_BACK_TEST, entryFn_noCapture_safeOwn)
@@ -647,18 +526,6 @@ TEST_F(THREAD_BACK_TEST, entryFn_noCapture_safeOwn)
         std::move(kept)
     )) << "REQ: null backFN refused";
     EXPECT_TRUE(kept) << "REQ: refusal does not take the caller's object";
-
-    auto back = mkBack_maxInFlight2<THREAD_BACK_TYPE>();
-    EXPECT_TRUE(back->limitNewTaskOK([] { return make_over<bool>(true); }, [](SafePtr<void>) {}));
-    EXPECT_TRUE(back->limitNewTaskOK([] { return make_over<bool>(true); }, [](SafePtr<void>) {}));
-    auto full = make_over<int>(4);
-    EXPECT_FALSE(back->limitNewTaskOK(
-        [](SafePtrOver<int>) -> SafePtrOver<void> { return {}; },
-        [](SafePtr<void>) {},
-        std::move(full)
-    )) << "REQ: full queue refused";
-    EXPECT_TRUE(full) << "REQ: full queue does not take the caller's object";
-    drainDoneFut(*back);
     EXPECT_EQ(0u, threadBack_.nFut());
 }
 // null fn must stay an empty entry. Wrapping it would make operator bool true and the worker would call it.
@@ -666,27 +533,25 @@ TEST_F(THREAD_BACK_TEST, own_nullFn_rejected_keepsCallerPtr)
 {
     SafePtrOver<void> (*nullFn)(SafePtrOver<int>) = nullptr;
     auto in = make_over<int>(1);
-    EXPECT_FALSE(threadBack_.newTaskOK(
-        nullFn, [](SafePtr<void>) {}, std::move(in)
-    )) << "REQ: null entry fn refused";
+    bool sawNull = false;
+    EXPECT_TRUE(threadBack_.newTaskOK(
+        nullFn, [&](SafePtr<void> ret) { sawNull = !ret; }, std::move(in)
+    )) << "REQ: null entry fn is reported through backFN";
+    EXPECT_TRUE(sawNull);
     EXPECT_TRUE(in) << "REQ: refusal does not take the caller's object";
-
-    auto inLimit = make_over<int>(2);
-    EXPECT_FALSE(threadBack_.limitNewTaskOK(
-        nullFn, [](SafePtr<void>) {}, std::move(inLimit)
-    )) << "REQ: limitNewTaskOK refuses null entry fn too";
-    EXPECT_TRUE(inLimit);
     EXPECT_EQ(0u, threadBack_.nFut());
 }
 // same SafePtrOver twice: the first move succeeds, the second throws, and the taken object is destroyed.
 TEST_F(THREAD_BACK_TEST, own_sameSafePtrOver_twice_dropsTaken)
 {
     auto in = make_over<int>(1);
-    EXPECT_FALSE(threadBack_.newTaskOK(
+    bool sawNull = false;
+    EXPECT_TRUE(threadBack_.newTaskOK(
         [](SafePtrOver<int>, SafePtrOver<int>) -> SafePtrOver<void> { return {}; },
-        [](SafePtr<void>) {},
+        [&](SafePtr<void> ret) { sawNull = !ret; },
         std::move(in), std::move(in)
     )) << "REQ: repeated SafePtrOver does not build a task";
+    EXPECT_TRUE(sawNull);
     EXPECT_FALSE(in) << "REQ: the taken SafePtrOver was destroyed with the failed build";
     EXPECT_EQ(0u, threadBack_.nFut());
 }
@@ -711,11 +576,13 @@ TEST_F(THREAD_BACK_TEST, own_afterGet_keepsCaller)
 {
     auto in = make_over<int>(4);
     auto kept = in.get();
-    EXPECT_FALSE(threadBack_.newTaskOK(
+    bool sawNull = false;
+    EXPECT_TRUE(threadBack_.newTaskOK(
         [](SafePtrOver<int>) -> SafePtrOver<void> { return {}; },
-        [](SafePtr<void>) {},
+        [&](SafePtr<void> ret) { sawNull = !ret; },
         std::move(in)
     )) << "REQ: a shared_ptr from get() blocks the entry";
+    EXPECT_TRUE(sawNull);
     EXPECT_TRUE(in) << "REQ: refusal leaves the SafePtrOver";
     EXPECT_EQ(4, *in.get());
     EXPECT_EQ(0u, threadBack_.nFut());
@@ -725,44 +592,17 @@ TEST_F(THREAD_BACK_TEST, own_kept_when_laterSafePtrOver_isNull)
 {
     auto first = make_over<int>(5);
     SafePtrOver<int> second;
-    EXPECT_FALSE(threadBack_.newTaskOK(
+    bool sawNull = false;
+    EXPECT_TRUE(threadBack_.newTaskOK(
         [](SafePtrOver<int>, SafePtrOver<int>) -> SafePtrOver<void> { return {}; },
-        [](SafePtr<void>) {},
+        [&](SafePtr<void> ret) { sawNull = !ret; },
         std::move(first), std::move(second)
     )) << "REQ: null SafePtrOver refuses the whole call before any move";
+    EXPECT_TRUE(sawNull);
     ASSERT_TRUE(first) << "REQ: the earlier SafePtrOver was not moved";
     EXPECT_EQ(5, *first.get());
     EXPECT_EQ(0u, threadBack_.nFut());
 }
-// newTaskArgOK_ repeats the public checks so a derived newTaskOK_ stays safe on its own.
-TEST_F(THREAD_BACK_TEST, bugFix_newTaskArg_rejects)
-{
-    struct Probe : ThreadBack
-    {
-        bool newTaskOK_(MT_SafeThEntryFN aEntry, UsrBackFN aBack, UniLog& aLog) noexcept override
-        {
-            return newTaskArgOK_(aEntry, aBack, aLog);
-        }
-        size_t hdlDoneFut(UniLog&) noexcept override { return 0; }
-        size_t nFut() const noexcept override { return 0; }
-    };
-    Probe probe;
-    auto entry = []() -> SafePtrOver<void> { return {}; };
-
-    const auto wrongThread = std::async(std::launch::async, [&probe, entry]
-    {
-        return probe.newTaskOK_(MT_SafeThEntryFN(entry), [](SafePtr<void>) {}, UniLog::defaultUniLog_);
-    }).get();
-    EXPECT_FALSE(wrongThread) << "REQ: other thread rejected";
-
-    EXPECT_FALSE(probe.newTaskOK_(MT_SafeThEntryFN(entry), nullptr, UniLog::defaultUniLog_))
-        << "REQ: null backFN rejected";
-    MT_SafeThEntryFN empty(entry);
-    empty = nullptr;
-    EXPECT_FALSE(probe.newTaskOK_(std::move(empty), [](SafePtr<void>) {}, UniLog::defaultUniLog_))
-        << "REQ: empty entry rejected";
-}
-
 TEST_F(THREAD_BACK_TEST, bugFix_entryCall_emptyRet_thenSecondCall)
 {
     MT_SafeThEntryFN entry([]() -> SafePtrOver<void> { return {}; });

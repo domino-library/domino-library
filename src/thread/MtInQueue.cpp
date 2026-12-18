@@ -136,9 +136,6 @@ SafePtrOver<void> MtInQueue::pop() noexcept
 // ***********************************************************************************************
 size_t MtInQueue::size(bool canBlock) const noexcept
 {
-    if (! mt_reqMainTH(__func__))
-        return 0;
-
     if (canBlock)
     {
         lock_guard guard(mt_mutex_);

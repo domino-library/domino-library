@@ -193,6 +193,8 @@ public:
 // 2024-03-19  CSZ       9)1-go domino -> n-go domino
 // 2025-03-31  CSZ       10)tolerate exception; rm recursion
 // 2026-04-06  CSZ       11)max perf + min mem/ev
+// 2026-11-24  CSZ       - prevEVs_/nextEVs_ for StrandDom
+// 2026-12-18  CSZ       - drop prevEVs_/nextEVs_; a business object owns its Strand
 // ***********************************************************************************************
 // - where:
 //   . start using domino for time-cost events

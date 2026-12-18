@@ -320,18 +320,15 @@ TEST_F(MtInQueueTest, mainThread_boundaries_wrongThread_rejected)
     EXPECT_TRUE(mt_getQ().mt_pushOK<int>(make_over<int>(3)));  // 1 in mt_queue_
     EXPECT_TRUE(mt_getQ().setHdlrOK<int>([](SafePtr<void>){}));
 
-    size_t wrongThreadSize = size_t(-1);
     size_t wrongThreadHandled = size_t(-1);
     bool wrongThreadSetHdlr = true;
     async(launch::async, [&]()
     {
-        wrongThreadSize = mt_getQ().size(true);
         wrongThreadSetHdlr = mt_getQ().setHdlrOK<bool>([](SafePtr<void>){});
         wrongThreadHandled = mt_getQ().handleAllEle();
         mt_getQ().clearAll();
     }).get();
 
-    EXPECT_EQ(0u, wrongThreadSize) << "REQ: reject wrong-thread size() before touching cache_";
     EXPECT_FALSE(wrongThreadSetHdlr) << "REQ: reject wrong-thread setHdlrOK()";
     EXPECT_EQ(0u, wrongThreadHandled) << "REQ: reject wrong-thread handleAllEle()";
     EXPECT_EQ(2u, mt_getQ().size(true)) << "REQ: wrong-thread clearAll() changes nothing";

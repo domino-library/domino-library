@@ -31,11 +31,12 @@ namespace rlib
 // - to check "am I main": mt_getMainTH() == std::this_thread::get_id()
 std::thread::id mt_getMainTH() noexcept;
 
-// * check if the current thread is the main thread
-//   . no zero-overhead way yet to guard every main-thread entry, so defer until better way
-//   . existing call sites stay; on violation: EMG, no throw, never abort
-//   . ret: true if in main-thread; false so caller MUST early-return
+// * why/req: aFn shall run in "main" thread
+//   . c++ not support common way to get physical main thread id
+//   * but logical main thread is better than physical, eg in some framework that spawn a thread as "main"
 // - usage: if (!mt_reqMainTH(__func__)) return;
+// - not pursues 100% safe: avoid mess everywhere, but most value-for-money
+// - impl in cpp: avoid multi-copy in diff cpp/lib
 [[nodiscard]] bool mt_reqMainTH(const char* aFn) noexcept;
 
 // ***********************************************************************************************

@@ -8,7 +8,7 @@
 // - why:
 //   . support both SafePtr & shared_ptr as UniPtr
 //   . switch between SafePtr & shared_ptr by the #if in this file
-//   . SPtr/WPtr: alias templates; make_ptr/static_ptr_cast/dyn_ptr_cast: function templates
+//   . SPtr/WPtr: alias templates; make_ptr/static_ptr_cast/dyn_ptr_cast/raw_ptr: function templates
 //   . domino lib is an example on how to use UniPtr & switch SafePtr/shared_ptr
 //
 // - why supports shared_ptr?
@@ -55,6 +55,12 @@ template<typename To, typename From>
 {
     return std::dynamic_pointer_cast<To>(aFrom);
 }
+// Address of the object, or nullptr. Valid while an owner keeps it.
+template<typename T>
+[[nodiscard]] T* raw_ptr(const SPtr<T>& aPtr) noexcept
+{
+    return aPtr.get();
+}
 
 // ***********************************************************************************************
 #else
@@ -80,6 +86,12 @@ template<typename To, typename From>
 {
     return safe_cast<To>(aFrom);
 }
+// Address of the object, or nullptr. SafePtr::get() is a shared_ptr; this is the address both modes share.
+template<typename T>
+[[nodiscard]] T* raw_ptr(const SPtr<T>& aPtr) noexcept
+{
+    return aPtr.get().get();
+}
 #endif
 
 }  // namespace
@@ -89,4 +101,5 @@ template<typename To, typename From>
 // 2024-02-13  CSZ       1)create
 // 2025-02-13  CSZ       2)all domino lib support both SafePtr & shared_ptr
 // 2026-10-20  CSZ       - replace macro
+// 2026-12-14  CSZ       - raw_ptr: one address from either SPtr
 // ***********************************************************************************************

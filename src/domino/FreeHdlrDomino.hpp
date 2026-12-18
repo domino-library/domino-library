@@ -37,7 +37,7 @@ public:
     [[nodiscard]] bool isRepeatHdlr(Domino::Event) const noexcept;
 
 protected:
-    void triggerHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv) noexcept override;
+    MsgCB bindHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv) override;
 
     void rmEv_(Domino::Event aValidEv) noexcept override;
 
@@ -61,7 +61,7 @@ void FreeHdlrDomino<aDominoType>::cb_hdlr_(FreeHdlrDomino* aSelfDom, Domino::Eve
         return;  // cb already dropped: the dom is gone, or this hdlr was removed
     // cb still owned by the dom, so aSelfDom is alive
     aSelfDom->rmOneHdlrOK_(aValidEv, hdlr);  // need at least HdlrDomino.rmOneHdlrOK_()
-    try { (*(hdlr.get()))(); }  // setHdlr() forbid cb==null
+    try { (*hdlr.get())(); }  // setHdlr() forbid cb==null
     catch(...) {
         EMG("(FreeHdlrDomino) hdlr() except=%s, ev=%zu", mt_exceptInfo(), aValidEv);
     }
@@ -107,25 +107,13 @@ void FreeHdlrDomino<aDominoType>::rmEv_(Domino::Event aValidEv) noexcept
 
 // ***********************************************************************************************
 template<class aDominoType>
-void FreeHdlrDomino<aDominoType>::triggerHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv) noexcept  // need at least HdlrDomino.triggerHdlr_()
+MsgCB FreeHdlrDomino<aDominoType>::bindHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv)
 {
-    // repeated hdlr
     if (isRepeatHdlr(aValidEv))
-    {
-        aDominoType::triggerHdlr_(aValidHdlr, aValidEv);  // need at least HdlrDomino.triggerHdlr_()
-        return;
-    }
-
-    HID("(FreeHdlrDom) trigger a rm-then-call msg for en=" << this->evName_(aValidEv));
-    if (!this->msgSelf_->newMsgOK(  // need at least HdlrDomino.msgSelf_
-        [self = this, aValidEv, weakHdlr = WeakMsgCB(aValidHdlr)]() noexcept {
-            cb_hdlr_(self, aValidEv, weakHdlr);  // not exe here
-        },
-        this->getPriority(aValidEv)  // need at least HdlrDomino.getPriority()
-    ))
-    {
-        ERR("(FreeHdlrDom) Failed to newMsgOK for en=" << this->evName_(aValidEv));
-    }
+        return aDominoType::bindHdlr_(aValidHdlr, aValidEv);
+    return [self = this, aValidEv, weakHdlr = WeakMsgCB(aValidHdlr)]() noexcept {
+        cb_hdlr_(self, aValidEv, weakHdlr);
+    };
 }
 
 }  // namespace
@@ -144,4 +132,8 @@ void FreeHdlrDomino<aDominoType>::triggerHdlr_(const SharedMsgCB& aValidHdlr, Do
 // 2025-04-05  CSZ       3)tolerate exception
 // 2026-10-02  CSZ       - cb_hdlr_: enhance safety
 // 2026-10-16  CSZ       - EMG in rare err
+// 2026-11-24  CSZ       - call through callHdlr_() so StrandDom sees this hdlr
+// 2026-12-13  CSZ       - bindHdlr_() so a posted msg can carry the strand from post time
+// 2026-12-18  CSZ       - call the hdlr directly; callHdlr_() is gone
+// 2026-12-18  CSZ       - bindHdlr_() chooses the callback; posting stays in HdlrDomino
 // ***********************************************************************************************

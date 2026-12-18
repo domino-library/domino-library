@@ -41,13 +41,22 @@
 #include <type_traits>
 #include <utility>
 
+#include "MT_PingMainTH.hpp"
 #include "MT_SafeThEntryFN.hpp"
 #include "UniLog.hpp"
 
 namespace rlib
 {
 // ***********************************************************************************************
-using UsrBackFN = std::function<void(SafePtr<void>)>;  // main thread: the cross is over
+using UsrBackFN = std::function<void(SafePtr<void>)>;  // main thread. nullptr means failure.
+
+// nullptr: submission or execution failed. May run before newTaskOK() returns.
+// viaMsgSelf() defers the user's code. An empty aBackFN is not called.
+inline void failBack_(UsrBackFN& aBackFN) noexcept
+{
+    try { aBackFN(SafePtr<void>{}); }
+    catch (...) { ERR("(ThreadBack) backFN except=" << mt_exceptInfo()); }
+}
 
 // ***********************************************************************************************
 class ThreadBack
@@ -56,6 +65,7 @@ public:
     // min for safety:
     // - discard backFN(): avoid longer & more complex scenario
     // - wait workers FOREVER: safe (& no choice)
+    // - Call from the logical main. A worker must not see this object.
     ThreadBack() noexcept = default;
     virtual ~ThreadBack() noexcept = default;
     // forbid:
@@ -64,14 +74,13 @@ public:
     ThreadBack(ThreadBack&&) = delete;
     ThreadBack& operator=(ThreadBack&&) = delete;
 
-    // - aUsrEntryFN: like std::thread(mt_aFN, mt_aArgPack...)
+    // - aUsrEntryFN: like std::thread(mt_aFN, mt_aArgPack...). A null return means failure.
     // - UsrBackFN: invoked on the main thread
+    // - false: not taken; no callback; entry arguments untouched. Empty aBackFN.
+    // - true: entry construction started, so aBackFN owns the result
+    //   . nullptr means failure. Cancellation or shutdown may discard the callback.
     template<class aUsrEntryFN, class... aEntryArgPack>
     [[nodiscard]] bool newTaskOK(aUsrEntryFN, UsrBackFN, aEntryArgPack&&...) noexcept;
-
-    // @brief: like newTaskOK but reject if nFut() >= maxInFlight_ (for users who want to limit max#)
-    template<class aUsrEntryFN, class... aEntryArgPack>
-    [[nodiscard]] bool limitNewTaskOK(aUsrEntryFN, UsrBackFN, aEntryArgPack&&...) noexcept;
 
     // @brief: Processes completed tasks and invokes their callbacks on the main thread.
     // @param UniLog: The logger to use for this operation.
@@ -80,47 +89,30 @@ public:
 
     [[nodiscard]] virtual size_t nFut() const noexcept = 0;
 
-private:
-    // -------------------------------------------------------------------------------------------
-    // derived classes enqueue here. Users call the template newTaskOK above.
-    [[nodiscard]] virtual bool newTaskOK_(MT_SafeThEntryFN, UsrBackFN, UniLog& = UniLog::defaultUniLog_) noexcept = 0;
 protected:
-    [[nodiscard]] bool newTaskArgOK_(const MT_SafeThEntryFN&, const UsrBackFN&, UniLog&) noexcept;
-
-    // limitNewTaskOK cap on outstanding tasks (nFut). Not a thread count:
-    // AsyncBack: max async tasks. ThPoolBack: max task-queue depth.
-    // newTaskOK itself may exceed it.
-    size_t  maxInFlight_ = 0;
+    // -------------------------------------------------------------------------------------------
+    // PRE: valid entry and aBackFN. Takes ownership of both.
+    // A launch failure calls aBackFN(nullptr).
+    virtual void newTask_(MT_SafeThEntryFN, UsrBackFN, UniLog& = UniLog::defaultUniLog_) noexcept = 0;
 };
 
 // ***********************************************************************************************
 template<class aUsrEntryFN, class... aEntryArgPack>
-bool ThreadBack::limitNewTaskOK(aUsrEntryFN mt_aFN, UsrBackFN aBackFN, aEntryArgPack&&... mt_aArgPack) noexcept
-{
-    if (!mt_reqMainTH(__func__))
-        return false;
-    if (nFut() >= maxInFlight_)
-    {
-        WRN("(ThreadBack) max reached (max=" << maxInFlight_ << "), reject new task");
-        return false;
-    }
-    return newTaskOK(mt_aFN, std::move(aBackFN), std::forward<aEntryArgPack>(mt_aArgPack)...);
-}
-
-template<class aUsrEntryFN, class... aEntryArgPack>
 bool ThreadBack::newTaskOK(aUsrEntryFN mt_aFN, UsrBackFN aBackFN, aEntryArgPack&&... mt_aArgPack) noexcept
 {
     static_assert(is_entry_fn<aUsrEntryFN>::value, "(ThreadBack) MT task must be capture-less");
-    if (!mt_reqMainTH(__func__))
-        return false;
     if (!aBackFN)
     {
         ERR("(ThreadBack) aBackFN=null doesn't make sense!!! Why not async() directly?");
         return false;
     }
     MT_SafeThEntryFN entry(mt_aFN, std::forward<aEntryArgPack>(mt_aArgPack)...);
-    if (!entry)  return false;
-    return newTaskOK_(std::move(entry), std::move(aBackFN), UniLog::defaultUniLog_);
+    if (!entry) {
+        failBack_(aBackFN);
+        return true;
+    }
+    newTask_(std::move(entry), std::move(aBackFN), UniLog::defaultUniLog_);
+    return true;
 }
 
 }  // namespace
@@ -136,6 +128,7 @@ bool ThreadBack::newTaskOK(aUsrEntryFN mt_aFN, UsrBackFN aBackFN, aEntryArgPack&
 // 2026-10-19  CSZ       - delete copy/move (polymorphic base)
 // 2026-11-05  CSZ       4)enhance entry-fn safety
 // 2026-11-13  CSZ       - backFN takes SafePtr: thread already crossed
+// 2026-11-23  CSZ       5)focus on unlimited resource; mv limited to LimitThreadBack
 // ***********************************************************************************************
 // - why SafePtrOver
 //   . entry args and the entry return stay SafePtrOver: one owner across the thread

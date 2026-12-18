@@ -14,53 +14,6 @@ namespace rlib
 {
 namespace {
 std::atomic<bool> g_canEnd{false};      // worker may poll; a pointer arg is not an entry arg
-std::atomic<bool> g_rejected{false};
-}
-// ***********************************************************************************************
-TEST_F(AsyncBackTest, GOLD_limitNewTaskOK_rejectWhenFull_then_acceptWhenFreed)
-{
-    g_canEnd = false;
-    g_rejected = false;
-    AsyncBack myBack(2);  // capacity=2
-
-    // fill 2 threads
-    EXPECT_TRUE(myBack.limitNewTaskOK(
-        []() -> SafePtrOver<void> {
-            while (not g_canEnd) std::this_thread::yield();
-            return make_over<bool>(true);
-        },
-        [](SafePtr<void>) {}
-    )) << "REQ: 1st task OK";
-
-    EXPECT_TRUE(myBack.limitNewTaskOK(
-        []() -> SafePtrOver<void> {
-            while (not g_canEnd) std::this_thread::yield();
-            return make_over<bool>(true);
-        },
-        [](SafePtr<void>) {}
-    )) << "REQ: 2nd task OK";
-
-    // 3rd task: rejected (full)
-    EXPECT_FALSE(myBack.limitNewTaskOK(
-        []() -> SafePtrOver<void> {
-            g_rejected = true;
-            return make_over<bool>(true);
-        },
-        [](SafePtr<void>) {}
-    )) << "REQ: rejected when full";
-
-    // release and accept
-    g_canEnd = true;
-    while (myBack.hdlDoneFut() == 0)
-        timedwait();
-
-    EXPECT_TRUE(myBack.limitNewTaskOK(
-        [] { return make_over<bool>(true); },
-        [](SafePtr<void>) {}
-    )) << "REQ: accept after slot freed";
-
-    drainDoneFut(myBack);
-    EXPECT_FALSE(g_rejected.load()) << "REQ: rejected task never runs";
 }
 
 // ThPoolBack has no ready-count: a completion is either on the done list or not.

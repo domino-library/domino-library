@@ -22,6 +22,7 @@
 #include <list>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "MT_PingMainTH.hpp"
@@ -34,10 +35,9 @@ class ThPoolBack : public ThreadBack
 {
 public:
     // @param aMaxThread: thread pool size; 0 -> MAX_THREAD (with warning)
-    // @param aMaxTaskQ: task queue capacity for limitNewTaskOK; 0 -> MAX_TASKQ (with warning)
     // @except if any thread cannot be created/joinable
-    explicit ThPoolBack(size_t aMaxThread = MAX_THREAD, size_t aMaxTaskQ = MAX_TASKQ) noexcept(false);
-    ~ThPoolBack() noexcept;
+    explicit ThPoolBack(size_t aMaxThread = MAX_THREAD) noexcept(false);
+    ~ThPoolBack() noexcept override { clean_(); }
 
     ThPoolBack(const ThPoolBack&) = delete;
     ThPoolBack& operator=(const ThPoolBack&) = delete;
@@ -46,10 +46,11 @@ public:
 
     using ThreadBack::newTaskOK;  // fn, back, args...
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
-    [[nodiscard]] size_t nFut() const noexcept override { return nInFlight_; }
+    [[nodiscard]] size_t nFut() const noexcept override;
 
+protected:
+    void newTask_(MT_SafeThEntryFN, UsrBackFN, UniLog& = UniLog::defaultUniLog_) noexcept override;
 private:
-    [[nodiscard]] bool newTaskOK_(MT_SafeThEntryFN, UsrBackFN, UniLog& = UniLog::defaultUniLog_) noexcept override;
     void mt_threadMain_() noexcept;  // runs in each pool thread
     void clean_() noexcept;
 
@@ -59,6 +60,10 @@ private:
     // simple: no need promise/future & related headache
     struct MT_ThTaskInfo_
     {
+        // By value, so the moves happen in this constructor, after the list node exists.
+        MT_ThTaskInfo_(MT_SafeThEntryFN aEntry, UsrBackFN aBack) noexcept
+            : mt_entryFN_(std::move(aEntry)), backFN_(std::move(aBack)) {}
+
         MT_SafeThEntryFN mt_entryFN_;
         UsrBackFN backFN_;
         SafePtrOver<void> mt_ret_;
@@ -73,7 +78,6 @@ private:
 
     // -------------------------------------------------------------------------------------------
     static constexpr size_t  MAX_THREAD = 100;      // rational default; stack costs 100*8M=800M
-    static constexpr size_t  MAX_TASKQ  = 10'000;   // rational default for limitNewTaskOK
 
 #ifdef IN_ALL_UT
 public:
@@ -106,4 +110,5 @@ public:
 //                       - entryFN except stays on the worker (tsan)
 // 2026-10-13  CSZ       - enhance & unify dtor
 // 2026-10-14  CSZ       - std::list + splice; node allocated on submit
+// 2026-11-23  CSZ       3)focus on unlimited resource; mv limited to LimitThreadBack
 // ***********************************************************************************************

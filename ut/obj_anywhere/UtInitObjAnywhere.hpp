@@ -15,6 +15,7 @@
 
 #include "ObjAnywhere.hpp"
 #include "AsyncBack.hpp"
+#include "LimitThreadBack.hpp"
 #include "DataDomino.hpp"
 #include "WbasicDatDom.hpp"
 #include "HdlrDomino.hpp"
@@ -78,6 +79,7 @@ struct UtInitObjAnywhere : public UniLog, public Test
     {
         if (!ObjAnywhere::isInit())
         {
+            mt_getMainTH();  // before any pool: this gtest thread is the one workers ping
             ObjAnywhere::init(*this);  // 1 ObjAnywhere in soak process since static
 
             EXPECT_TRUE(ObjAnywhere::emplaceObjOK(make_ptr<MsgSelf>(uniLogName()), *this))
@@ -107,6 +109,7 @@ struct UtInitObjAnywhere : public UniLog, public Test
 
             EXPECT_TRUE(ObjAnywhere::newObjOK<AsyncBack >()) << "REQ: init AsyncBack";
             EXPECT_TRUE(ObjAnywhere::newObjOK<ThPoolBack>()) << "REQ: init ThPoolBack";
+            EXPECT_TRUE(ObjAnywhere::newObjOK<LimitThreadBack<ThPoolBack>>()) << "REQ: init LimitThreadBack";
         }
 
         // - example how main() callback MsgSelf to handle all msgs

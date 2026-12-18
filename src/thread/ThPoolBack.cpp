@@ -12,7 +12,7 @@ using namespace std;
 namespace rlib
 {
 // ***********************************************************************************************
-ThPoolBack::ThPoolBack(size_t aMaxThread, size_t aMaxTaskQ)
+ThPoolBack::ThPoolBack(size_t aMaxThread)
 {
     try {
         // validate
@@ -21,15 +21,9 @@ ThPoolBack::ThPoolBack(size_t aMaxThread, size_t aMaxTaskQ)
             WRN("!!! aMaxThread=0 is meaningless, force to " << MAX_THREAD);
             aMaxThread = MAX_THREAD;
         }
-        if (aMaxTaskQ == 0)
-        {
-            WRN("!!! aMaxTaskQ=0 is meaningless, force to " << MAX_TASKQ);
-            aMaxTaskQ = MAX_TASKQ;
-        }
 
         // create threads
         thPool_.reserve(aMaxThread);  // not construct any thread
-        maxInFlight_ = aMaxTaskQ;  // construct-time limit for limitNewTaskOK
         for (size_t i = 0; i < aMaxThread; ++i)
             thPool_.emplace_back(&ThPoolBack::mt_threadMain_, this);
     } catch(...) {  // ut can't cover this branch; rare but safer
@@ -37,6 +31,51 @@ ThPoolBack::ThPoolBack(size_t aMaxThread, size_t aMaxTaskQ)
         EMG("(ThPoolBack) Except=%s when creating nThread=%zu", mt_exceptInfo(), aMaxThread);
         throw;  // break constructor
     }
+}
+
+// ***********************************************************************************************
+void ThPoolBack::clean_() noexcept
+{
+    {
+        // must hold mutex: otherwise worker may check stop=false, miss notify, then wait forever
+        lock_guard lock(mt_mutex_);
+        mt_stopAllTH_.store(true, std::memory_order_release);
+    }
+    mt_qCv_.notify_all();
+
+    for (auto&& th : thPool_)
+        if (th.joinable())
+            th.join();  // safer: avoid terminate when destruct th
+    // Joined: each worker has already spliced its node into mt_doneQ_. Do not run backFN (it may newTaskOK()).
+    if (nInFlight_ != 0)
+        WRN("(ThPoolBack) discard nFut=" << nInFlight_);
+    mt_taskQ_.clear();
+    mt_doneQ_.clear();
+    nInFlight_ = 0;
+}
+
+// ***********************************************************************************************
+size_t ThPoolBack::hdlDoneFut(UniLog& oneLog) noexcept
+{
+    // Snapshot: a backFN that submits more work must not keep this call draining forever.
+    // list's default ctor does not allocate, and swap does not throw.
+    list<MT_ThTaskInfo_> done;
+    {
+        lock_guard lock(mt_mutex_);
+        done.swap(mt_doneQ_);
+    }
+
+    size_t nHandled = 0;
+    while (! done.empty())
+    {
+        auto& task = done.front();
+        --nInFlight_;  // before backFN, so LimitThreadBack sees the freed slot
+        try { task.backFN_(SafePtr<void>(std::move(task.mt_ret_))); }  // crossed
+        catch (...) { ERR("(ThPoolBack) backFN() except=" << mt_exceptInfo()); }
+        done.pop_front();  // ~backFN on this (main) thread
+        ++nHandled;
+    }
+    return nHandled;
 }
 
 // ***********************************************************************************************
@@ -78,83 +117,32 @@ void ThPoolBack::mt_threadMain_() noexcept
 }
 
 // ***********************************************************************************************
-ThPoolBack::~ThPoolBack() noexcept
-{
-    clean_();
-}
-
-// ***********************************************************************************************
-void ThPoolBack::clean_() noexcept
-{
-    {
-        // must hold mutex: otherwise worker may check stop=false, miss notify, then wait forever
-        lock_guard lock(mt_mutex_);
-        mt_stopAllTH_.store(true, std::memory_order_release);
-    }
-    mt_qCv_.notify_all();
-
-    for (auto&& th : thPool_)
-        if (th.joinable())
-            th.join();  // safer: avoid terminate when destruct th
-    // Joined: each worker has already spliced its node into mt_doneQ_. Do not run backFN (it may newTaskOK()).
-    if (nInFlight_ != 0)
-        WRN("(ThPoolBack) discard nFut=" << nInFlight_);
-    mt_taskQ_.clear();
-    mt_doneQ_.clear();
-    nInFlight_ = 0;
-}
-
-// ***********************************************************************************************
-size_t ThPoolBack::hdlDoneFut(UniLog& oneLog) noexcept
-{
-    if (! mt_reqMainTH(__func__))
-        return 0;
-
-    // Snapshot: a backFN that submits more work must not keep this call draining forever.
-    // list's default ctor does not allocate, and swap does not throw.
-    list<MT_ThTaskInfo_> done;
-    {
-        lock_guard lock(mt_mutex_);
-        done.swap(mt_doneQ_);
-    }
-
-    size_t nHandled = 0;
-    while (! done.empty())
-    {
-        auto& task = done.front();
-        --nInFlight_;  // before backFN, so limitNewTaskOK sees the freed slot
-        try { task.backFN_(SafePtr<void>(std::move(task.mt_ret_))); }  // crossed
-        catch (...) { ERR("(ThPoolBack) backFN() except=" << mt_exceptInfo()); }
-        done.pop_front();  // ~backFN on this (main) thread
-        ++nHandled;
-    }
-    return nHandled;
-}
-
-// ***********************************************************************************************
-bool ThPoolBack::newTaskOK_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLog& oneLog) noexcept
+void ThPoolBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLog&) noexcept
 {
     try {
-        if (! newTaskArgOK_(mt_aEntryFN, aBackFN, oneLog))
-            return false;
-
-        // Only allocation for this task. If it throws, ~MT_ThTaskInfo_ runs on this thread.
+        // PRE: newTaskOK() passed a valid entry and aBackFN.
+        // Node first, then the constructor moves. bad_alloc leaves aBackFN here.
         // splice into the shared list does not allocate.
         list<MT_ThTaskInfo_> one;
-        one.push_back(MT_ThTaskInfo_{std::move(mt_aEntryFN), std::move(aBackFN), {}});  // GCOVR_EXCL_BR_LINE bad_alloc only
+        one.emplace_back(std::move(mt_aEntryFN), std::move(aBackFN));  // GCOVR_EXCL_BR_LINE bad_alloc only
         {
             lock_guard lock(mt_mutex_);
             mt_taskQ_.splice(mt_taskQ_.end(), one);
             ++nInFlight_;
         }
         mt_qCv_.notify_one();  // notify thread pool to run a new task
-
-        return true;
-    } catch(...) {  // ut can't cover: push_back throws only on bad_alloc
-        // node was not queued; ~backFN already ran on this thread
+    } catch(...) {  // GCOVR_EXCL_START ut can't cover: emplace or lock throws
+        // emplace throws before the move. lock() throws after aBackFN is inside one,
+        // and unwinding destroys it, so aBackFN here may already be empty.
         EMG("(ThPoolBack) except=%s in newTaskOK", mt_exceptInfo());
-        return false;  // GCOVR_EXCL_LINE
-    }
+        failBack_(aBackFN);
+    }  // GCOVR_EXCL_STOP
+}
+
+// ***********************************************************************************************
+size_t ThPoolBack::nFut() const noexcept
+{
+    return nInFlight_;
 }
 
 }  // namespace

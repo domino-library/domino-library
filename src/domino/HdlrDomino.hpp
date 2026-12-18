@@ -56,7 +56,9 @@ public:
 
 protected:
     void effect_(Domino::Event aEv) noexcept override;
-    virtual void triggerHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv) noexcept;
+    void triggerHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv) noexcept;
+    // The message posts this. A derived dom can capture state here, before the hdlr runs.
+    virtual MsgCB bindHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv);
     virtual bool rmOneHdlrOK_(Domino::Event aValidEv, const SharedMsgCB& aValidHdlr) noexcept;  // by aValidHdlr
 
     void rmEv_(Domino::Event aValidEv) noexcept override;
@@ -90,8 +92,8 @@ HdlrDomino<aDominoType>::HdlrDomino(const LogName& aUniLogName) : aDominoType(aU
 template<class aDominoType>
 void HdlrDomino<aDominoType>::cb_hdlr_(Domino::Event aValidEv, const WeakMsgCB& aWeakCB) noexcept
 {
-    if (auto cb = aWeakCB.lock()) {  // cb available
-        try { (*(cb.get()))(); }  // setHdlr() forbid cb==null
+    if (auto cb = aWeakCB.lock()) {  // cb still held: the dom that owns it is alive
+        try { (*cb.get())(); }  // setHdlr() forbid cb==null
         catch(...) {
             EMG("(HdlrDomino) hdlr() except=%s, ev=%zu", mt_exceptInfo(), aValidEv);
         }
@@ -258,15 +260,19 @@ template<class aDominoType>
 void HdlrDomino<aDominoType>::triggerHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv) noexcept
 {
     HID("(HdlrDom) trigger a new msg.");
-    if (!msgSelf_->newMsgOK(
-        [aValidEv, weakMsgCB = WeakMsgCB(aValidHdlr)]() noexcept {
-            cb_hdlr_(aValidEv, weakMsgCB);  // not exe here
-        },
-        getPriority(aValidEv)
-    ))
+    if (!msgSelf_->newMsgOK(bindHdlr_(aValidHdlr, aValidEv), getPriority(aValidEv)))
     {
         ERR("(HdlrDom) Failed to newMsgOK for en=" << this->evName_(aValidEv));
     }
+}
+
+// ***********************************************************************************************
+template<class aDominoType>
+MsgCB HdlrDomino<aDominoType>::bindHdlr_(const SharedMsgCB& aValidHdlr, Domino::Event aValidEv)
+{
+    return [aValidEv, weakMsgCB = WeakMsgCB(aValidHdlr)]() noexcept {
+        cb_hdlr_(aValidEv, weakMsgCB);
+    };
 }
 
 }  // namespace
@@ -287,4 +293,8 @@ void HdlrDomino<aDominoType>::triggerHdlr_(const SharedMsgCB& aValidHdlr, Domino
 // 2025-04-05  CSZ       3)tolerate exception
 // 2026-10-02  CSZ       - cb_hdlr_: enhance safety
 // 2026-10-16  CSZ       - EMG in rare err
+// 2026-11-24  CSZ       - callHdlr_() so StrandDom can set the current strand
+// 2026-12-13  CSZ       - bindHdlr_() so the posted msg can capture its strand
+// 2026-12-18  CSZ       - call the hdlr directly; callHdlr_() is gone
+// 2026-12-18  CSZ       - triggerHdlr_() posts; it is not virtual
 // ***********************************************************************************************
