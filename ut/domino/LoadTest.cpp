@@ -44,6 +44,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "LimitThreadBack.hpp"
@@ -167,6 +168,7 @@ SafePtrOver<void> loadStrandTask_(int aOk, uint32_t aSpin)
 template<class aDom> struct LoadTest : UtInitObjAnywhere
 {
     static constexpr std::chrono::seconds kCleanupWait{15};
+    static constexpr std::chrono::seconds kStallTimeout{15};
 
     enum class Run_ : uint8_t { Success, UserAbort, RandomAbort, TaskFail };
     enum class Kind_ : uint8_t { Ready, Check, Full, Verify };
@@ -912,19 +914,25 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
 
         // Each completion pings the semaphore. timedwait() drains only 100, so a count of
         // calls trips while those pings are still instant and the pool has not run.
+        // Any one counter moving is progress. A sum can hide a drop against a rise.
+        auto snap = [this] {
+            return std::tuple{
+                nClosed_, nAdvanced_, nPost_, nAdmitted_, done_->size(),
+                back_->nFut(), back_->nBuf(), getMsgSelf()->nMsg(),
+                schedAt_, afterAt_, nLocal_, nAbortSent_, nFail_, nGrown_,
+                outer_ ? 1u : 0u, sawOuterBlock_ ? 1u : 0u};
+        };
         auto idleSince = std::chrono::steady_clock::now();
-        size_t mark = 0;
+        auto mark = snap();
         while (nClosed_ < nFileAll || back_->nFut() || getMsgSelf()->nMsg() || !done_->empty() || outer_
             || (runKind_ != Run_::UserAbort && schedAt_ < sched_.size())
             || (runKind_ == Run_::RandomAbort && afterAt_ < lateHeld_.size())
             || (isAbort() && abortLatched_ && nAbortSent_ < nAbortReq)) {
-            const size_t now = nClosed_ + nAdvanced_ + nPost_ + nAdmitted_ + done_->size()
-                + back_->nFut() + schedAt_ + afterAt_ + nLocal_ + nAbortSent_ + nFail_ + nGrown_
-                + (sawOuterBlock_ ? 1u : 0u);
+            const auto now = snap();
             if (now != mark) {
                 mark = now;
                 idleSince = std::chrono::steady_clock::now();
-            } else if (std::chrono::steady_clock::now() - idleSince > kCleanupWait) {
+            } else if (std::chrono::steady_clock::now() - idleSince > kStallTimeout) {
                 ADD_FAILURE() << "stall closed=" << nClosed_ << " advanced=" << nAdvanced_
                     << " post=" << nPost_ << " fut=" << back_->nFut()
                     << " buf=" << back_->nBuf()
