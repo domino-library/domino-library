@@ -910,7 +910,9 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         if (HasFailure())
             return;
 
-        size_t still = 0;
+        // Each completion pings the semaphore. timedwait() drains only 100, so a count of
+        // calls trips while those pings are still instant and the pool has not run.
+        auto idleSince = std::chrono::steady_clock::now();
         size_t mark = 0;
         while (nClosed_ < nFileAll || back_->nFut() || getMsgSelf()->nMsg() || !done_->empty() || outer_
             || (runKind_ != Run_::UserAbort && schedAt_ < sched_.size())
@@ -919,19 +921,18 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             const size_t now = nClosed_ + nAdvanced_ + nPost_ + nAdmitted_ + done_->size()
                 + back_->nFut() + schedAt_ + afterAt_ + nLocal_ + nAbortSent_ + nFail_ + nGrown_
                 + (sawOuterBlock_ ? 1u : 0u);
-            if (now == mark) {
-                if (++still > 200) {
-                    ADD_FAILURE() << "stall closed=" << nClosed_ << " advanced=" << nAdvanced_
-                        << " post=" << nPost_ << " fut=" << back_->nFut()
-                        << " msg=" << getMsgSelf()->nMsg() << " sched=" << schedAt_
-                        << " after=" << afterAt_
-                        << " local=" << nLocal_ << " outer=" << outer_
-                        << " grown=" << nGrown_ << " fail=" << nFail_;
-                    return;
-                }
-            } else {
-                still = 0;
+            if (now != mark) {
                 mark = now;
+                idleSince = std::chrono::steady_clock::now();
+            } else if (std::chrono::steady_clock::now() - idleSince > kCleanupWait) {
+                ADD_FAILURE() << "stall closed=" << nClosed_ << " advanced=" << nAdvanced_
+                    << " post=" << nPost_ << " fut=" << back_->nFut()
+                    << " buf=" << back_->nBuf()
+                    << " msg=" << getMsgSelf()->nMsg() << " sched=" << schedAt_
+                    << " after=" << afterAt_
+                    << " local=" << nLocal_ << " outer=" << outer_
+                    << " grown=" << nGrown_ << " fail=" << nFail_;
+                return;
             }
 
             clearOuter_();
