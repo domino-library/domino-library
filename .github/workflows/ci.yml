@@ -50,8 +50,10 @@ jobs:
       run: cmake -Dci=cov -DCMAKE_CXX_COMPILER="g++" -S . -B build-cov && cmake --build build-cov -j
 
     # fair-sched: default lets the thread that just ran keep the CPU, so a logger can starve its peer
+    # LoadTest: one ~70k-event graph per case. valgrind -O0 with HID does not finish it here.
+    # soak.sh still runs it.
     - name: ut
-      run: SLICE=always-malloc G_DEBUG=gc-friendly valgrind -v --tool=memcheck --fair-sched=yes --leak-check=full --num-callers=40 --log-file=build-cov/cov.valgrind.log --error-exitcode=6 ./build-cov/ut_exe --gtest_brief=1
+      run: SLICE=always-malloc G_DEBUG=gc-friendly valgrind -v --tool=memcheck --fair-sched=yes --leak-check=full --num-callers=40 --log-file=build-cov/cov.valgrind.log --error-exitcode=6 ./build-cov/ut_exe --gtest_brief=1 --gtest_filter=-LoadTest*
 
     - name: install gcovr
       run: pip install gcovr
