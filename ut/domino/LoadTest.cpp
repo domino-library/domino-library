@@ -447,12 +447,27 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         else return std::mt19937(static_cast<uint32_t>(UnitTest::GetInstance()->random_seed()))() & 1u;
     }
 
+    // Four cases share this dom. A run drops only the names it created last time.
+    // Attr and quo names follow the plan, so a sibling can leave the same name true.
+    void dropBusiness_(aDom& aDom_)
+    {
+        // evNames() is a snapshot, so removal does not invalidate this loop.
+        for (const auto& en : aDom_.evNames()) {
+            if (en.compare(0, 7, "[/dest/") == 0 || en.compare(0, 6, "[/bar/") == 0
+                || en.compare(0, 6, "[/bar]") == 0) {
+                EXPECT_TRUE(aDom_.rmEvOK(en));
+            }
+        }
+    }
+
     std::shared_ptr<aDom> getDom()
     {
         if (!keepDom()) return std::make_shared<aDom>("load");
         keepDom_ = true;
         auto dom = ObjAnywhere::getObj<aDom>().get();
         soakReuseDom_forUt(*dom);
+        if constexpr (CanRmEV<aDom>::value)
+            dropBusiness_(*dom);  // this business starts false; other suites' events stay
         return dom;
     }
 
