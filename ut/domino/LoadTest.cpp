@@ -12,10 +12,14 @@
 // * a file is Ready, Check, Full, or Verify. sigA or sigB runs first
 //   . the rest of that file's graph is linked only after sig succeeds
 //   . attrs, and then distr / verify, follow from that result
-// * quo0 is true on every file, so sumFnc can open. The other five quos, per subDest:
-//   two true on every file, two one file short, one per file
-//   . a file sets its bits after sig. subDest quo / sumFnc are the AND of its files
-// * half of the attr inputs are already waiting; the rest arrive shuffled, with pong steps
+// * one quo aggregate per subDest, as in concludeFnc(): all-in means the files are done
+//   after sig; otherwise they take a strand again for the remaining work.
+//   . sig releases its strand before that decision, so a 500-file subDest cannot fill the cap of 100
+// * one shared file: the first subscriber starts the only task; a busy subscriber waits;
+//   one subscriber arrives after it is done and is told immediately
+// * half of the attr inputs are already waiting; each turn feeds a small shuffled batch, with pongs
+//   . success must see both orders: input already true when the attr link is made, and the link
+//     made while the input is still false
 // * an attr task starts only after its sig is done and its own input has arrived
 // * a few tasks spin on the worker, so completions are not one length
 // * one outer overload: an admitted file keeps running, a new file waits, then admission resumes
@@ -56,11 +60,14 @@ constexpr size_t nFileBig    = 500;
 constexpr size_t nFileSmall  = 10;
 constexpr size_t nAttrInFile = 10;
 constexpr size_t nFileAll    = nSubBig * nFileBig + (nSub - nSubBig) * nFileSmall;
+constexpr size_t nFeedLo     = 16;    // one turn. Sig results are applied before the next batch
+constexpr size_t nFeedHi     = 64;
 constexpr uint32_t kSlowSpin = 20000; // rare worker-side spin, so completions are not one length
 constexpr size_t kSlowEvery  = 32;
 
 // dest
 const std::string enAbortReq       = "[/dest/abortReq]";
+const std::string enShared         = "[/dest/sharedDone]";
 const std::string enAbortExe       = "[/dest/abortExe]";
 const std::string enStep_0         = "[/dest/step_0]";
 const std::string enSigSwitch      = "[/dest/sigSwitch]";
@@ -89,6 +96,8 @@ const char SubSigExe[]     = "sigExe";
 const char SubSigDone[]    = "sigDone";
 const char SubSumFnc[]     = "sumFnc";
 const char SubPrepReq[]    = "prepReq";
+const char SubFacts[]      = "facts";  // every file's sig is in; not a quo bit
+const char SubComplete[]   = "complete"; // quo0 all true: files finish, no second strand
 const char SubPrepExe[]    = "prepExe";
 const char SubPrepDone[]   = "prepDone";
 const char SubAllFileDone[]= "allFileDone";
@@ -159,6 +168,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
 {
     static constexpr std::chrono::seconds kCleanupWait{15};
     static constexpr std::chrono::seconds kStallTimeout{15};
+    static constexpr size_t lateShare_ = 2;  // this subDest links prep only after the shared file is done
 
     enum class Hit_ : uint8_t { None, Buf, Abort, Task };
     enum class Kind_ : uint8_t { Ready, Check, Full, Verify };
@@ -166,7 +176,8 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     enum class Quo_ : uint8_t { All, Miss, Rand };
     struct SubQuo_ {
         std::array<Quo_, nFileQuo> mode_{};
-        std::array<size_t, nFileQuo> miss_{};  // file in this sub that omits a Miss quo
+        std::array<size_t, nFileQuo> miss_{};
+        bool complete_ = false;  // quo0 aggregate: files are done after sig
     };
 
     struct Plan_ {
@@ -197,8 +208,11 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         SFile(const SFile&) = delete;
         SFile& operator=(const SFile&) = delete;
 
-        [[nodiscard]] bool admitted() const noexcept { return admitted_; }
-        [[nodiscard]] bool closed() const noexcept { return closed_; }
+        [[nodiscard]] bool admitted() const noexcept
+        {
+            return phase_ == Phase_::Sig || phase_ == Phase_::Working;
+        }
+        [[nodiscard]] bool closed() const noexcept { return phase_ == Phase_::Closed; }
         [[nodiscard]] uint8_t quo() const noexcept { return plan_->quo_; }
         [[nodiscard]] bool acceptFail(Step_ aStep, size_t aAttr) const noexcept
         {
@@ -207,11 +221,15 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         }
 
         [[nodiscard]] bool build();
-        [[nodiscard]] bool start();
+        enum class Phase_ : uint8_t { Idle, Sig, Waiting, Working, Closed };
+        enum class Admit_ : uint8_t { Started, NoSlot, Skip };
+        Admit_ start();
         [[nodiscard]] bool apply(Step_ aStep, size_t aAttr);
         void close();
 
     private:
+        void releaseStrand_();
+        Admit_ openPhase_();
         [[nodiscard]] bool grow_();
         [[nodiscard]] bool putQuo_();
         [[nodiscard]] bool linkAttrs_(bool aJoinCloses);
@@ -225,11 +243,8 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         size_t id_;
         size_t sub_;
         size_t file_;
-        size_t stepped_ = 0;
         Strand strand_{};
-        bool admitted_ = false;
-        bool closed_ = false;
-        bool grown_ = false;
+        Phase_ phase_ = Phase_::Idle;
     };
 
     std::shared_ptr<aDom> dom_;
@@ -260,8 +275,8 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     size_t nTaskPlan_ = 0;       // tasks if every file runs to the end
     size_t nBarExpect_ = 0;
     std::array<size_t, 4> nKind_{};
+    std::array<uint8_t, nSub> complete_{};  // 1: quo0 all true, no second strand
     size_t schedAt_ = 0;
-    size_t next_ = 0;
     size_t nLive_ = 0;
     size_t nLiveMax_ = 0;
     size_t nClosed_ = 0;
@@ -271,9 +286,17 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     size_t nTaskApplied_ = 0;    // task results written into the dom
     size_t nLate_ = 0;
     size_t nGrown_ = 0;
+    size_t nReleased_ = 0;    // sig done, strand returned, before the subDest decides
+    size_t nPhase2_ = 0;
+    size_t nPhase2Plan_ = 0;
     size_t nSigA_ = 0;
     size_t nSigB_ = 0;
     size_t nPong_ = 0;
+    size_t nSharedPost_ = 0;  // the shared file is downloaded once
+    size_t nSharedGot_ = 0;   // subDest preps that waited for the shared file
+    size_t nWorkSub_ = 0;     // subDests whose quo0 says there is more work
+    size_t nInputFirst_ = 0;  // attr link made while its input was already true
+    size_t nDepFirst_ = 0;    // attr link made first; the input arrived later
     size_t abortAfter_ = 0;  // failed/abort: abort once this many task results are written
     size_t nAbortExtra_ = 0; // further setState(abortReq) after the abort-count hit
     size_t nAbortSame_ = 0;  // repeats that left the event unchanged
@@ -359,14 +382,24 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             && okPrev(aDone, {{aExe, true}}) && okBar(aDone);
     }
 
+    // Prep waits for the request and the shared file. A subDest that finishes after sig
+    // never sets the request, so this edge simply does not fire.
+    bool linkPrep_(size_t aSub)
+    {
+        const auto exe = enSub(SubPrepExe, aSub);
+        const auto done = enSub(SubPrepDone, aSub);
+        return okPrev(exe, {{enSub(SubPrepReq, aSub), true}, {enShared, true}})
+            && okHdlr(exe, [this]{ ++nSharedGot_; })
+            && okPrev(done, {{exe, true}})
+            && okBar(done);
+    }
+
     void initSubS(size_t aSub)
     {
         const auto enOpen       = enSub(SubStep_0, aSub);
         const auto enCheckExe   = enSub(SubSigExe, aSub);
         const auto enCheckDone  = enSub(SubSigDone, aSub);
         const auto enJudgeExe   = enSub(SubSumFnc, aSub);
-        const auto enPrepExe    = enSub(SubPrepExe, aSub);
-        const auto enPrepDone   = enSub(SubPrepDone, aSub);
         const auto enAllFileExe = enSub(SubAllFileDone, aSub);
         const auto enSubDone    = enSub(SubStep1_done, aSub);
         const auto enPostExe    = enSub(SubPostExe, aSub);
@@ -381,12 +414,12 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         ASSERT_TRUE(onHdlr(enSub(SubStep_fnc, aSub)));
         ASSERT_TRUE(linkExe(enCheckExe, enCheckDone, {{enOpen, true}, {enSub(SubSigReq, aSub), true}}));
 
-        ASSERT_TRUE(okPrev(enJudgeExe, {{enOpen, true}}));
-        ASSERT_TRUE(onHdlr(enJudgeExe));
-        for (size_t i = 0; i < nFileQuo; ++i)
-            ASSERT_TRUE(okPrev(enSub(FileQuoS[i], aSub), {{enJudgeExe, true}}));
-
-        ASSERT_TRUE(linkExe(enPrepExe, enPrepDone, {{enSub(SubPrepReq, aSub), true}}));
+        // Facts, not quo0. The handler reads the quo aggregate and chooses the path.
+        ASSERT_TRUE(okPrev(enJudgeExe, {{enSub(SubFacts, aSub), true}}));
+        ASSERT_TRUE(okHdlr(enJudgeExe, [this, aSub]{ decide_(aSub); }));
+        if (aSub != lateShare_) {
+            ASSERT_TRUE(linkPrep_(aSub));
+        }
 
         ASSERT_TRUE(okPrev(enAllFileExe, {{enOpen, true}}));
         ASSERT_TRUE(onHdlr(enAllFileExe));
@@ -414,7 +447,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         for (size_t sub = 0; sub < nSub; ++sub) {
             boot.emplace(enSub(SubStep_0, sub), true);
             boot.emplace(enSub(SubSigReq, sub), true);
-            boot.emplace(enSub(SubPrepReq, sub), true);
         }
         ASSERT_EQ(boot.size(), dom_->setState(boot));
     }
@@ -455,17 +487,17 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     {
         Plan_ plan;
         plan.useB_ = (rng_() & 1u) != 0;
-        const auto roll = rng_() % 20u;
-        if (roll == 0) {
+        if (aSubQuo.complete_) {
             plan.kind_ = Kind_::Ready;
-        } else if (roll < 3) {
+            plan.nAttr_ = 0;
+        } else if ((aFile % 3u) == 0) {
             plan.kind_ = Kind_::Check;
             plan.nAttr_ = static_cast<uint8_t>(1u + (rng_() % 4u));
-        } else if (roll < 5) {
-            plan.kind_ = Kind_::Verify;
+        } else if ((aFile % 3u) == 1) {
+            plan.kind_ = Kind_::Full;
             plan.nAttr_ = static_cast<uint8_t>(nAttrInFile);
         } else {
-            plan.kind_ = Kind_::Full;
+            plan.kind_ = Kind_::Verify;
             plan.nAttr_ = static_cast<uint8_t>(nAttrInFile);
         }
 
@@ -494,15 +526,17 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         nBarExpect_ += plan.nAttr_;
         nBarExpect_ += plan.kind_ == Kind_::Verify ? 2u : 1u;
         ++nKind_[static_cast<size_t>(plan.kind_)];
+        if (plan.kind_ != Kind_::Ready)
+            ++nPhase2Plan_;
         return plan;
     }
 
-    // quo0 is true on every file: it opens sumFnc, and sumFnc is a prev of every sub quo.
-    // The other five: two true on every file, two one file short, one per file.
+    // quo0 is the concludeFnc() bit. The other five only exercise the AND.
     SubQuo_ planSub_(size_t aSub)
     {
         SubQuo_ sub;
-        sub.mode_[0] = Quo_::All;
+        sub.complete_ = complete_[aSub] != 0;
+        sub.mode_[0] = sub.complete_ ? Quo_::All : Quo_::Miss;
         std::array<Quo_, nFileQuo - 1> rest{
             Quo_::All, Quo_::All, Quo_::Miss, Quo_::Miss, Quo_::Rand};
         std::shuffle(rest.begin(), rest.end(), rng_);
@@ -511,6 +545,15 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         for (size_t quo = 0; quo < nFileQuo; ++quo)
             sub.miss_[quo] = rng_() % nFile(aSub);
         return sub;
+    }
+
+    // All-in: nothing further. Otherwise files may take a strand again.
+    void decide_(size_t aSub)
+    {
+        const bool done = dom_->state(enSub(FileQuoS[0], aSub));
+        EXPECT_EQ(complete_[aSub] != 0, done) << "sub=" << aSub;
+        const auto next = done ? SubComplete : SubPrepReq;
+        EXPECT_EQ(1u, dom_->setState({{enSub(next, aSub), true}}));
     }
 
     // Abort once this many task results are written. The same requestAbort_() as a full buffer.
@@ -543,7 +586,14 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     {
         plan_.reserve(nFileAll);
         attrReady_.reserve(nFileAll * nAttrInFile);
-        nBarExpect_ = 5u * nSub + 1u;  // each subDest's five Done bars + [/dest/logDone]
+        nBarExpect_ = 4u * nSub + 1u;  // check, post, clean, save, plus [/dest/logDone]
+        complete_[0] = 0;  // big subDest keeps going, so inputs and sigs interleave
+        complete_[1] = 1;  // big subDest is done after sig
+        complete_[lateShare_] = 0;
+        for (size_t sub = lateShare_ + 1; sub < nSub; ++sub)
+            complete_[sub] = (rng_() & 1u) ? 1u : 0u;
+        nWorkSub_ = static_cast<size_t>(std::count(complete_.begin(), complete_.end(), 0));
+        nBarExpect_ += nWorkSub_;  // prep runs only when quo0 says there is more work
         for (size_t sub = 0; sub < nSub; ++sub) {
             const auto subQuo = planSub_(sub);
             for (size_t file = 0; file < nFile(sub); ++file)
@@ -681,17 +731,18 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
 
     void admit_()
     {
-        while (next_ < nFileAll && !abortLatched_ && !outer_) {
-            if (!file_[next_]->start())
-                break;
-            ++next_;
+        for (auto& file : file_) {
+            if (abortLatched_ || outer_)
+                return;
+            if (file->start() == SFile::Admit_::NoSlot)
+                return;
         }
     }
 
     // One episode: admitted work continues, a new file is refused, then admission resumes.
     void armOuter_()
     {
-        if (outer_ || sawOuterBlock_ || abortLatched_ || next_ >= nFileAll)
+        if (outer_ || sawOuterBlock_ || abortLatched_)
             return;
         if (nLive_ < LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT)
             return;
@@ -705,12 +756,16 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         if (!outer_ || nLive_ >= LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT
             || back_->nFut() >= LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT)
             return;
-        if (!abortLatched_ && next_ < nFileAll) {
-            if (file_[next_]->start()) {
-                ADD_FAILURE() << "admitted during outer overload";
-                ++next_;
-            } else {
-                sawOuterBlock_ = true;
+        if (!abortLatched_) {
+            for (auto& file : file_) {
+                const auto got = file->start();
+                if (got == SFile::Admit_::Skip)
+                    continue;
+                if (got == SFile::Admit_::Started)
+                    ADD_FAILURE() << "admitted during outer overload";
+                else
+                    sawOuterBlock_ = true;
+                break;
             }
         }
         back_->outerOverload(false);
@@ -746,7 +801,9 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     {
         if (abortLatched_)
             return;
-        while (schedAt_ < sched_.size()) {
+        const size_t nTurn = nFeedLo + static_cast<size_t>(rng_() % (nFeedHi - nFeedLo + 1));
+        size_t n = 0;
+        while (schedAt_ < sched_.size() && n < nTurn) {
             const auto id = sched_[schedAt_++];
             if (id == idPong_) {
                 this->pongMsgSelf_();
@@ -754,6 +811,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             } else {
                 ASSERT_EQ(1u, dom_->setState({{attrReady_[id], true}}));
             }
+            ++n;
             if (abortLatched_)
                 return;
         }
@@ -766,6 +824,22 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             return;
         if (back_->nBuf() > 0)
             sawBuffered_ = true;
+    }
+
+    void shareReq_()
+    {
+        if (nSharedPost_ != 0)
+            return;
+        ASSERT_TRUE(back_->newTaskOK(loadStrandTask_, viaMsgSelf([this](SafePtr<void> aRet) {
+            // The task is posted with a success argument. An empty result is a real failure,
+            // and waiting for the stall timeout would hide it.
+            ASSERT_TRUE(dom_);
+            ASSERT_TRUE(aRet);
+            // enShared is already true. Linking now is a subscriber that arrives after it.
+            ASSERT_EQ(1u, dom_->setState({{enShared, true}}));
+            ASSERT_TRUE(linkPrep_(lateShare_));
+        }), 1, 0));
+        ++nSharedPost_;
     }
 
     void run_()
@@ -822,6 +896,10 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         if (HasFailure())
             return;
         prime_();
+        if (HasFailure())
+            return;
+        shareReq_();
+        shareReq_();  // already started: must not post again
         if (HasFailure())
             return;
 
@@ -959,11 +1037,12 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
                         << "sub=" << sub << " file=" << file << " quo=" << quo;
                 }
             }
-            const bool gate = (all & 1u) != 0;
-            EXPECT_EQ(gate, dom_->state(enSub(SubSumFnc, sub))) << "sub=" << sub;
+            EXPECT_TRUE(dom_->state(enSub(SubSumFnc, sub))) << "sub=" << sub;
+            EXPECT_EQ(complete_[sub] != 0, dom_->state(enSub(SubComplete, sub))) << "sub=" << sub;
+            EXPECT_EQ(complete_[sub] == 0, dom_->state(enSub(SubPrepReq, sub))) << "sub=" << sub;
+            EXPECT_EQ(complete_[sub] == 0, dom_->state(enSub(SubPrepDone, sub))) << "sub=" << sub;
             for (size_t quo = 0; quo < nFileQuo; ++quo) {
-                // sub quo waits for sumFnc and for every file's own bit.
-                const bool on = gate && (all & (1u << quo)) != 0;
+                const bool on = (all & (1u << quo)) != 0;
                 EXPECT_EQ(on, dom_->state(enSub(FileQuoS[quo], sub)))
                     << "sub=" << sub << " quo=" << quo;
                 sawTrue = sawTrue || on;
@@ -998,9 +1077,8 @@ bool LoadTest<aDom>::SFile::build()
     const auto abort = enFile(FileAbort, sub_, file_);
     const auto sigA = enFile(FileSigA, sub_, file_);
     const auto sigB = enFile(FileSigB, sub_, file_);
-    const auto prepDone = enSub(SubPrepDone, sub_);
-    if (!ut_->okPrev(sigA, {{enFile("open", sub_, file_), true}, {enFile("pickA", sub_, file_), true}, {prepDone, true}})
-        || !ut_->okPrev(sigB, {{enFile("open", sub_, file_), true}, {enFile("pickB", sub_, file_), true}, {prepDone, true}}))
+    if (!ut_->okPrev(sigA, {{enFile("open", sub_, file_), true}, {enFile("pickA", sub_, file_), true}})
+        || !ut_->okPrev(sigB, {{enFile("open", sub_, file_), true}, {enFile("pickB", sub_, file_), true}}))
         return false;
 
     if (!ut_->okPri(done, EMsgPri_MIN) || !ut_->okHdlr(done, [this]{ close(); }))
@@ -1011,7 +1089,7 @@ bool LoadTest<aDom>::SFile::build()
         return false;
 
     if (!ut_->okPrev(enSub(SubAllFileDone, sub_), {{done, true}})
-        || !ut_->okPrev(enSub(SubSumFnc, sub_), {{enFile(FileQuoS[0], sub_, file_), true}}))
+        || !ut_->okPrev(enSub(SubFacts, sub_), {{enFile("concluded", sub_, file_), true}}))
         return false;
     for (size_t quo = 0; quo < nFileQuo; ++quo)
         if (!ut_->okPrev(enSub(FileQuoS[quo], sub_), {{enFile(FileQuoS[quo], sub_, file_), true}}))
@@ -1028,29 +1106,75 @@ bool LoadTest<aDom>::SFile::build()
             post_(Step_::Sig, 0);
         }))
         return false;
+    if (plan_->kind_ == Kind_::Ready) {
+        const auto take = enFile("takeGo", sub_, file_);
+        if (!ut_->okBar(enFile("settled", sub_, file_))
+            || !ut_->okPrev(take, {{enFile("concluded", sub_, file_), true}, {enSub(SubComplete, sub_), true}})
+            || !ut_->okHdlr(take, [this]{
+                if (phase_ == Phase_::Closed)
+                    return;
+                ++ut_->nGrown_;
+                ut_->dom_->setState({
+                    {enFile("settled", sub_, file_), true},
+                    {enFile(FileDone, sub_, file_), true}});
+            }))
+            return false;
+    }
     return true;
 }
 
 template<class aDom>
-bool LoadTest<aDom>::SFile::start()
+typename LoadTest<aDom>::SFile::Admit_ LoadTest<aDom>::SFile::start()
 {
-    if (!ut_->back_ || admitted_ || closed_)
-        return false;
+    if (!ut_->back_ || phase_ == Phase_::Closed)
+        return Admit_::Skip;
+    if (phase_ == Phase_::Idle)
+        return openPhase_();
+    // SubPrepDone is the shared file plus the request. The request alone does not open phase 2.
+    if (phase_ == Phase_::Waiting && ut_->dom_->state(enSub(SubPrepDone, sub_)))
+        return openPhase_();
+    return Admit_::Skip;
+}
+
+template<class aDom>
+typename LoadTest<aDom>::SFile::Admit_ LoadTest<aDom>::SFile::openPhase_()
+{
     strand_ = ut_->back_->tryStartStrand();
     if (strand_.invalid())
-        return false;
-    const auto pick = plan_->useB_ ? enFile("pickB", sub_, file_) : enFile("pickA", sub_, file_);
-    if (ut_->dom_->setState({{enFile("open", sub_, file_), true}, {pick, true}}) != 2u) {
-        strand_ = {};
-        ADD_FAILURE() << "open file " << id_;
-        return false;
-    }
-    admitted_ = true;
+        return Admit_::NoSlot;
+    const bool phase2 = phase_ == Phase_::Waiting;
     ++ut_->nAdmitted_;
     ++ut_->nLive_;
     if (ut_->nLive_ > ut_->nLiveMax_)
         ut_->nLiveMax_ = ut_->nLive_;
-    return true;
+    if (!phase2) {
+        const auto pick = plan_->useB_ ? enFile("pickB", sub_, file_) : enFile("pickA", sub_, file_);
+        if (ut_->dom_->setState({{enFile("open", sub_, file_), true}, {pick, true}}) != 2u) {
+            strand_ = {};
+            --ut_->nLive_;
+            --ut_->nAdmitted_;
+            ADD_FAILURE() << "open file " << id_;
+            return Admit_::Skip;
+        }
+        phase_ = Phase_::Sig;
+        return Admit_::Started;
+    }
+    phase_ = Phase_::Working;
+    ++ut_->nPhase2_;
+    if (!grow_())
+        ADD_FAILURE() << "phase2 file " << id_;
+    return Admit_::Started;
+}
+
+template<class aDom>
+void LoadTest<aDom>::SFile::releaseStrand_()
+{
+    if (phase_ != Phase_::Sig)
+        return;
+    strand_ = {};
+    --ut_->nLive_;
+    ++ut_->nReleased_;
+    phase_ = Phase_::Waiting;
 }
 
 template<class aDom>
@@ -1060,27 +1184,20 @@ bool LoadTest<aDom>::SFile::apply(Step_ aStep, size_t aAttr)
     case Step_::Sig:
         if (ut_->dom_->setState({{enFile("sigDone", sub_, file_), true}}) != 1u)
             return false;
-        if (!grow_())
+        if (!putQuo_())
             return false;
-        ++stepped_;
+        releaseStrand_();  // facts are in; the slot is free before the subDest decides
+        if (ut_->dom_->setState({{enFile("concluded", sub_, file_), true}}) != 1u)
+            return false;
         return true;
     case Step_::Attr:
-        if (ut_->dom_->setState({{enAttrDone(sub_, file_, aAttr), true}}) != 1u)
-            return false;
-        ++stepped_;
-        return true;
+        return ut_->dom_->setState({{enAttrDone(sub_, file_, aAttr), true}}) == 1u;
     case Step_::Verify:
-        if (ut_->dom_->setState({{enFile("verifyDone", sub_, file_), true}}) != 1u)
-            return false;
-        ++stepped_;
-        return true;
+        return ut_->dom_->setState({{enFile("verifyDone", sub_, file_), true}}) == 1u;
     case Step_::Distr:
-        if (ut_->dom_->setState({
+        return ut_->dom_->setState({
                 {enFile("distrDone", sub_, file_), true},
-                {enFile(FileDone, sub_, file_), true}}) != 2u)
-            return false;
-        ++stepped_;
-        return true;
+                {enFile(FileDone, sub_, file_), true}}) == 2u;
     }
     return false;
 }
@@ -1088,17 +1205,8 @@ bool LoadTest<aDom>::SFile::apply(Step_ aStep, size_t aAttr)
 template<class aDom>
 bool LoadTest<aDom>::SFile::grow_()
 {
-    if (grown_ || !putQuo_())
-        return false;
     bool ok = false;
     switch (plan_->kind_) {
-    case Kind_::Ready:
-        if (!ut_->okBar(enFile("settled", sub_, file_)))
-            return false;
-        ok = ut_->dom_->setState({
-            {enFile("settled", sub_, file_), true},
-            {enFile(FileDone, sub_, file_), true}}) == 2u;
-        break;
     case Kind_::Check:
         ok = linkAttrs_(true);
         break;
@@ -1108,10 +1216,11 @@ bool LoadTest<aDom>::SFile::grow_()
     case Kind_::Verify:
         ok = linkAttrs_(false) && linkVerify_() && linkDistr_("verifyDone");
         break;
+    case Kind_::Ready:
+        return false;
     }
     if (!ok)
         return false;
-    grown_ = true;
     ++ut_->nGrown_;
     return true;
 }
@@ -1133,9 +1242,19 @@ bool LoadTest<aDom>::SFile::linkAttrs_(bool aJoinCloses)
     Domino::SimuEvents joined;
     for (size_t attr = 0; attr < plan_->nAttr_; ++attr) {
         const auto ready = ut_->attrReady_[plan_->attrBase_ + attr];
-        if (!ut_->okPrev(enAttr(sub_, file_, attr), {{sigDone, true}, {ready, true}}))
+        const bool inputFirst = ut_->dom_->state(ready);
+        const auto attrEN = enAttr(sub_, file_, attr);
+        if (!ut_->okPrev(attrEN, {{sigDone, true}, {ready, true}}))
             return false;
-        if (!ut_->okHdlr(enAttr(sub_, file_, attr), [this, attr]{ post_(Step_::Attr, attr); }))
+        // sigDone is already true, so this attr is true exactly when its input is.
+        EXPECT_EQ(inputFirst, ut_->dom_->state(attrEN));
+        if (!ut_->okHdlr(attrEN, [this, attr, inputFirst] {
+                if (inputFirst)
+                    ++ut_->nInputFirst_;
+                else
+                    ++ut_->nDepFirst_;
+                post_(Step_::Attr, attr);
+            }))
             return false;
         const auto done = enAttrDone(sub_, file_, attr);
         joined.emplace(done, true);
@@ -1177,7 +1296,7 @@ bool LoadTest<aDom>::SFile::linkDistr_(const char* aPrevLeaf)
 template<class aDom>
 void LoadTest<aDom>::SFile::finish_()
 {
-    if (closed_)
+    if (phase_ == Phase_::Closed)
         return;
     const auto done = enFile(FileDone, sub_, file_);
     if (ut_->dom_->state(done))
@@ -1188,11 +1307,12 @@ void LoadTest<aDom>::SFile::finish_()
 template<class aDom>
 void LoadTest<aDom>::SFile::close()
 {
-    if (closed_)
+    if (closed())
         return;
-    closed_ = true;
+    const bool hold = admitted();
+    phase_ = Phase_::Closed;
     ++ut_->nClosed_;
-    if (admitted_) {
+    if (hold) {
         strand_ = {};
         --ut_->nLive_;
     }
@@ -1228,15 +1348,15 @@ void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
     if (!took) {
         ++ut_->nTaskRejected_;
         // A live strand refused while the queue is already at its cap: that is buffer full.
-        if (ut_->hit_ == LoadTest<aDom>::Hit_::Buf && live && !closed_ && !ut_->abortLatched_
+        if (ut_->hit_ == LoadTest<aDom>::Hit_::Buf && live && phase_ != Phase_::Closed && !ut_->abortLatched_
             && queued >= ut_->bufLimit_) {
             ut_->sawBufReject_ = true;
             ut_->requestAbort_();
-        } else if (!ut_->abortLatched_ && !closed_)
+        } else if (!ut_->abortLatched_ && phase_ != Phase_::Closed)
             ADD_FAILURE() << "file " << id_ << " lost its strand";
         return;
     }
-    if (closed_)
+    if (phase_ == Phase_::Closed)
         ADD_FAILURE() << "closed file " << id_ << " accepted a task";
     ++ut_->nPost_;
     if (aStep != Step_::Sig)
@@ -1259,12 +1379,19 @@ TYPED_TEST(LoadTest, success)
     EXPECT_EQ(0u, this->nTaskRejected_);
     EXPECT_EQ(0u, this->nLate_);
     EXPECT_EQ(nFileAll, this->nGrown_);
-    EXPECT_EQ(nFileAll, this->nSigA_ + this->nSigB_);
+    EXPECT_EQ(nFileAll, this->nReleased_);
+    EXPECT_EQ(this->nPhase2Plan_, this->nPhase2_);
+    EXPECT_EQ(nFileAll + this->nPhase2Plan_, this->nAdmitted_);
     EXPECT_GT(this->nSigA_, 0u);
     EXPECT_GT(this->nSigB_, 0u);
-    EXPECT_EQ(nFileAll, this->nAdmitted_);
+    EXPECT_GT(this->nInputFirst_, 0u);
+    EXPECT_GT(this->nDepFirst_, 0u);
+    EXPECT_EQ(this->attrReady_.size(), this->nInputFirst_ + this->nDepFirst_);
     EXPECT_EQ(this->nMsgPong_, this->nPong_);
     EXPECT_EQ(this->sched_.size(), this->schedAt_);
+    EXPECT_EQ(nFileAll, this->nSigA_ + this->nSigB_);
+    EXPECT_EQ(1u, this->nSharedPost_);
+    EXPECT_EQ(this->nWorkSub_, this->nSharedGot_);
     this->checkQuo_();
     this->checkPressure_();
     this->checkIdle_();
@@ -1284,6 +1411,7 @@ TYPED_TEST(LoadTest, failed)
 
     this->checkHit_();
     EXPECT_LT(this->nTaskApplied_, this->nTaskPlan_);
+    EXPECT_EQ(1u, this->nSharedPost_);
     this->checkIdle_();
 }
 
