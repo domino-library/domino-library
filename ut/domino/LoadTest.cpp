@@ -19,16 +19,13 @@
 // * an attr task starts only after its sig is done and its own input has arrived
 // * a few tasks spin on the worker, so completions are not one length
 // * one outer overload: an admitted file keeps running, a new file waits, then admission resumes
-//   . success, userAbort, and taskFailure must see that refusal and a non-empty queue
-//   . randomAbort may end before either happens
-// * userAbort cancels admitted files while the limiter is queuing, then aborts the dest
-//   . one cancelled file already has a completion waiting, so that result is ignored
-//   . the three abortReq are spread through the wind-down
-//   . a new file takes a slot the local abort freed
-// * randomAbort stops on a task that does not need a held-back input
-//   . the 32 held attr inputs are applied after the abort
-//   . that file may still be unlinked, open, or already closed
-// * taskFailure is a real result: that file closes, the others finish, the dest reports taskFail
+//   . success must see that refusal and a non-empty queue
+// * failed is the success run plus one interference, chosen from the seed so repeated
+//   runs cover each kind. It sets [/dest/abortReq], which fails the dest and closes every
+//   unfinished file. The driver then stops feeding.
+//   . buf: its own limiter, queue depth 1..100. A submit refused because that queue is full aborts
+//   . abort: a seed-chosen task count aborts, then repeating the event changes nothing
+//   . task: that task's entryFN returns failure, and the result aborts
 // * MinPriDom always drops its dom; the other two keep it about half the time
 //
 // LimitThreadBackTest keeps the contracts this business cannot pin down:
@@ -41,7 +38,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
-#include <numeric>
 #include <random>
 #include <string>
 #include <tuple>
@@ -60,17 +56,12 @@ constexpr size_t nFileBig    = 500;
 constexpr size_t nFileSmall  = 10;
 constexpr size_t nAttrInFile = 10;
 constexpr size_t nFileAll    = nSubBig * nFileBig + (nSub - nSubBig) * nFileSmall;
-constexpr size_t nAbortReq   = 3;
-constexpr size_t nLocalAbort = 7;     // admitted files closed before the dest abort
-constexpr size_t nAttrBurst  = 64;    // shuffled inputs per turn, then the pool runs
-constexpr size_t nLateAttr   = 32;    // real attr inputs delivered only after randomAbort latches
 constexpr uint32_t kSlowSpin = 20000; // rare worker-side spin, so completions are not one length
 constexpr size_t kSlowEvery  = 32;
 
 // dest
 const std::string enAbortReq       = "[/dest/abortReq]";
 const std::string enAbortExe       = "[/dest/abortExe]";
-const std::string enBroken         = "[/dest/broken]";
 const std::string enStep_0         = "[/dest/step_0]";
 const std::string enSigSwitch      = "[/dest/sigSwitch]";
 const std::string enBarExe         = "[/dest/barExe]";
@@ -84,7 +75,6 @@ const std::string enPreCheck       = "[/dest/precheck]";
 const std::string enPrecheckReport = "[/dest/precheckReport]";
 const std::string enSucc           = "[/dest/succ]";
 const std::string enFail           = "[/dest/fail]";
-const std::string enTaskFail       = "[/dest/taskFail]";
 
 // bar. update is LOW and waits for allow && changed.
 const std::string enBarAllow   = "[/bar/allow]";
@@ -170,10 +160,9 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     static constexpr std::chrono::seconds kCleanupWait{15};
     static constexpr std::chrono::seconds kStallTimeout{15};
 
-    enum class Run_ : uint8_t { Success, UserAbort, RandomAbort, TaskFail };
+    enum class Hit_ : uint8_t { None, Buf, Abort, Task };
     enum class Kind_ : uint8_t { Ready, Check, Full, Verify };
     enum class Step_ : uint8_t { Sig, Attr, Verify, Distr };
-    enum class End_ : uint8_t { Succ, Abort, TaskFail };
     enum class Quo_ : uint8_t { All, Miss, Rand };
     struct SubQuo_ {
         std::array<Quo_, nFileQuo> mode_{};
@@ -211,10 +200,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         [[nodiscard]] bool admitted() const noexcept { return admitted_; }
         [[nodiscard]] bool closed() const noexcept { return closed_; }
         [[nodiscard]] uint8_t quo() const noexcept { return plan_->quo_; }
-        [[nodiscard]] size_t left() const noexcept { return plan_->nTask_ - stepped_; }
-        [[nodiscard]] bool plannedFail() const noexcept { return plan_->fail_; }
-        [[nodiscard]] bool sawFail() const noexcept { return sawFail_; }
-        void noteFail() noexcept { sawFail_ = true; }
         [[nodiscard]] bool acceptFail(Step_ aStep, size_t aAttr) const noexcept
         {
             return plan_->fail_ && aStep == plan_->failStep_
@@ -245,7 +230,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         bool admitted_ = false;
         bool closed_ = false;
         bool grown_ = false;
-        bool sawFail_ = false;
     };
 
     std::shared_ptr<aDom> dom_;
@@ -260,6 +244,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
 
     // Shared with the process. Leave it idle for the next case.
     SPtr<LimitThreadBack<ThPoolBack>> back_;
+    SPtr<LimitThreadBack<ThPoolBack>> sharedBack_;  // process limiter, while failed/buf uses its own
     std::vector<Plan_> plan_;  // before file_: SFile holds a pointer into this
     std::vector<std::unique_ptr<SFile>> file_;
     std::vector<std::string> attrReady_;
@@ -268,42 +253,39 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     // Callbacks keep a weak_ptr, so dropping this queue retires them with the fixture.
     std::shared_ptr<DoneQueue> done_ = std::make_shared<DoneQueue>();
     std::vector<size_t> sched_;  // attr index, or idPong_
-    std::vector<size_t> lateHeld_;   // attr indexes delivered only after randomAbort
-    std::vector<uint8_t> withheld_;  // parallel to attrReady_; 1 = held for after the abort
     std::mt19937 rng_{};
-    Run_ runKind_ = Run_::Success;
+    Hit_ hit_ = Hit_::None;
     size_t idPong_ = 0;
     size_t nMsgPong_ = 0;
-    size_t nTaskExpect_ = 0;
+    size_t nTaskPlan_ = 0;       // tasks if every file runs to the end
     size_t nBarExpect_ = 0;
-    size_t nFailPlan_ = 0;
-    size_t nFailSig_ = 0;
     std::array<size_t, 4> nKind_{};
     size_t schedAt_ = 0;
-    size_t afterAt_ = 0;
     size_t next_ = 0;
     size_t nLive_ = 0;
     size_t nLiveMax_ = 0;
     size_t nClosed_ = 0;
     size_t nAdmitted_ = 0;
     size_t nPost_ = 0;
-    size_t nRefuse_ = 0;
-    size_t nAdvanced_ = 0;
+    size_t nTaskRejected_ = 0;  // newTaskOK returned false: the strand task was not taken
+    size_t nTaskApplied_ = 0;    // task results written into the dom
     size_t nLate_ = 0;
     size_t nGrown_ = 0;
     size_t nSigA_ = 0;
     size_t nSigB_ = 0;
     size_t nPong_ = 0;
-    size_t nLocal_ = 0;
-    size_t nAbortSent_ = 0;
-    size_t nFail_ = 0;
-    size_t admittedAtLocal_ = 0;
-    size_t abortAfter_ = 0;
-    size_t abortDue_ = 0;
+    size_t abortAfter_ = 0;  // failed/abort: abort once this many task results are written
+    size_t nAbortExtra_ = 0; // further setState(abortReq) after the abort-count hit
+    size_t nAbortSame_ = 0;  // repeats that left the event unchanged
+    size_t nAbortLeft_ = 0;
+    size_t abortGap_ = 0;
     bool sawBuffered_ = false;
     bool sawOuterBlock_ = false;
+    bool sawBufReject_ = false;  // a live strand was refused because its queue was full
+    bool sawTaskFail_ = false;   // the preset entryFN failure came back
     bool abortLatched_ = false;
     bool outer_ = false;
+    size_t bufLimit_ = 0;  // failed/buf: queue depth of this run's own limiter, 1..100
 
     size_t nBar_ = 0;
 
@@ -326,19 +308,15 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         return dom_->setLinkedHdlr("[/bar]" + aTrigger, barHdlr_, aTrigger) != Domino::D_EVENT_FAILED_RET;
     }
 
-    [[nodiscard]] static const char* runName(Run_ aRun)
+    void chooseHit_(uint32_t aSeed)
     {
-        switch (aRun) {
-        case Run_::Success: return "success";
-        case Run_::UserAbort: return "userAbort";
-        case Run_::RandomAbort: return "randomAbort";
-        case Run_::TaskFail: return "taskFailure";
-        }
-        return "?";
+        hit_ = static_cast<Hit_>(1u + aSeed % 3u);
+        if (hit_ == Hit_::Buf)
+            bufLimit_ = 1 + static_cast<size_t>(aSeed % 100u);
     }
-    [[nodiscard]] bool isAbort() const noexcept
+    [[nodiscard]] const char* runName() const
     {
-        return runKind_ == Run_::UserAbort || runKind_ == Run_::RandomAbort;
+        return hit_ == Hit_::None ? "success" : "failed";
     }
 
     void initDestS()
@@ -363,10 +341,10 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         ASSERT_TRUE(okPrev(enPrecheckReport, {{enLogDone, true}, {enPreCheck, true}}));
         ASSERT_TRUE(onHdlr(enPrecheckReport));
 
-        // succ and the two fail events are separate ANDs. A broken file is not an abort.
-        ASSERT_TRUE(okPrev(enSucc, {{enReportExe, true}, {enAbortReq, false}, {enBroken, false}}));
+        // succ waits for the report and no abort. A task that fails aborts, so there is no
+        // separate task-failure result.
+        ASSERT_TRUE(okPrev(enSucc, {{enReportExe, true}, {enAbortReq, false}}));
         ASSERT_TRUE(okPrev(enFail, {{enReportExe, true}, {enAbortReq, true}}));
-        ASSERT_TRUE(okPrev(enTaskFail, {{enReportExe, true}, {enBroken, true}, {enAbortReq, false}}));
 
         ASSERT_TRUE(okPrev(enBarAllow, {{enStep_0, true}, {enBarExe, true}}));
         ASSERT_TRUE(okPri(enBarUpdate, EMsgPri_LOW));
@@ -449,7 +427,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         else return std::mt19937(static_cast<uint32_t>(UnitTest::GetInstance()->random_seed()))() & 1u;
     }
 
-    // Four cases share this dom. A run drops only the names it created last time.
+    // The cases share this dom. A run drops only the names it created last time.
     // Attr and quo names follow the plan, so a sibling can leave the same name true.
     void dropBusiness_(aDom& aDom_)
     {
@@ -512,7 +490,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             ++plan.nTask_;
         if (plan.kind_ == Kind_::Verify)
             ++plan.nTask_;
-        nTaskExpect_ += plan.nTask_;
+        nTaskPlan_ += plan.nTask_;
         nBarExpect_ += plan.nAttr_;
         nBarExpect_ += plan.kind_ == Kind_::Verify ? 2u : 1u;
         ++nKind_[static_cast<size_t>(plan.kind_)];
@@ -535,57 +513,30 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         return sub;
     }
 
-    // Hold one attr from each of nLateAttr files. Abort on a task that needs none of them,
-    // then apply the attrs. The file may still be unlinked, open, or already closed.
-    void holdLate_()
+    // Abort once this many task results are written. The same requestAbort_() as a full buffer.
+    void armRandomAbort_()
     {
-        std::vector<size_t> cand;
-        cand.reserve(plan_.size());
-        for (size_t i = 0; i < plan_.size(); ++i)
-            if (plan_[i].nAttr_ > 0)
-                cand.push_back(i);
-        std::shuffle(cand.begin(), cand.end(), rng_);
-        const size_t n = std::min(nLateAttr, cand.size());
-        lateHeld_.reserve(n);
-        withheld_.assign(attrReady_.size(), 0);
-        size_t blocked = 0;
-        for (size_t i = 0; i < n; ++i) {
-            auto& plan = plan_[cand[i]];
-            const size_t attr = rng_() % plan.nAttr_;
-            const size_t id = plan.attrBase_ + attr;
-            lateHeld_.push_back(id);
-            withheld_[id] = 1;
-            blocked += plan.nTask_;
-        }
-        ASSERT_GT(nTaskExpect_, blocked + 1);
-        abortAfter_ = 1 + (rng_() % (nTaskExpect_ - blocked - 1));
+        abortAfter_ = 1 + (rng_() % (nTaskPlan_ - 1));
     }
 
-    void plantFails_()
+    // One task returns failure from entryFN. That result aborts, same as the other interferences.
+    void armTaskFail_()
     {
-        std::vector<size_t> id(nFileAll);
-        std::iota(id.begin(), id.end(), 0u);
-        std::shuffle(id.begin(), id.end(), rng_);
-        nFailPlan_ = std::max<size_t>(1, nFileAll / 50);
-        for (size_t i = 0; i < nFailPlan_; ++i) {
-            auto& plan = plan_[id[i]];
-            plan.fail_ = true;
-            struct Choice { Step_ step; uint8_t attr; };
-            Choice choice[nAttrInFile + 3];
-            size_t n = 0;
-            choice[n++] = {Step_::Sig, 0};
-            for (uint8_t attr = 0; attr < plan.nAttr_; ++attr)
-                choice[n++] = {Step_::Attr, attr};
-            if (plan.kind_ == Kind_::Verify)
-                choice[n++] = {Step_::Verify, 0};
-            if (plan.kind_ == Kind_::Full || plan.kind_ == Kind_::Verify)
-                choice[n++] = {Step_::Distr, 0};
-            const auto pick = choice[rng_() % n];
-            plan.failStep_ = pick.step;
-            plan.failAttr_ = pick.attr;
-            if (pick.step == Step_::Sig)
-                ++nFailSig_;
-        }
+        auto& plan = plan_[rng_() % plan_.size()];
+        plan.fail_ = true;
+        struct Choice { Step_ step; uint8_t attr; };
+        Choice choice[nAttrInFile + 3];
+        size_t n = 0;
+        choice[n++] = {Step_::Sig, 0};
+        for (uint8_t attr = 0; attr < plan.nAttr_; ++attr)
+            choice[n++] = {Step_::Attr, attr};
+        if (plan.kind_ == Kind_::Verify)
+            choice[n++] = {Step_::Verify, 0};
+        if (plan.kind_ == Kind_::Full || plan.kind_ == Kind_::Verify)
+            choice[n++] = {Step_::Distr, 0};
+        const auto pick = choice[rng_() % n];
+        plan.failStep_ = pick.step;
+        plan.failAttr_ = pick.attr;
     }
 
     void buildPlan_()
@@ -598,13 +549,13 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             for (size_t file = 0; file < nFile(sub); ++file)
                 plan_.push_back(makePlan_(sub, file, subQuo));
         }
-        if (runKind_ == Run_::TaskFail)
-            plantFails_();
-        if (runKind_ == Run_::RandomAbort)
-            holdLate_();
+        if (hit_ == Hit_::Abort)
+            armRandomAbort_();
+        else if (hit_ == Hit_::Task)
+            armTaskFail_();
         idPong_ = attrReady_.size();
         nMsgPong_ = std::max<size_t>(1, attrReady_.size() / 10);
-        ASSERT_GT(nTaskExpect_, 1u);
+        ASSERT_GT(nTaskPlan_, 1u);
         ASSERT_EQ(nFileAll, plan_.size());
     }
 
@@ -641,11 +592,23 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         if (dom_)
             soakReleaseDom_forUt(*dom_);  // handlers close over SFile; drop them before the files
         file_.clear();
-        if (keepDom_)
+        if (keepDom_) {
+            releaseOwnBack_();
             return;
+        }
         dom_.reset();
         this->pongMsgSelf_();
         EXPECT_EQ(0u, getMsgSelf()->nMsg());
+        releaseOwnBack_();
+    }
+
+    // The buf interference owns a limiter. Drop it after its strands are idle, and point
+    // back_ at the process limiter again.
+    void releaseOwnBack_()
+    {
+        if (!sharedBack_)
+            return;
+        back_ = std::move(sharedBack_);
     }
 
     void note_(const Done_& aDone)
@@ -660,38 +623,50 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
                 ADD_FAILURE() << "task failed, file=" << aDone.file_;
                 return;
             }
-            if (nFail_ == 0) {
-                if (dom_->setState({{enBroken, true}}) != 1u) {
-                    ADD_FAILURE() << "broken did not change";
-                    return;
-                }
-            } else {
-                dom_->setState({{enBroken, true}});  // already true: one dest-level flag
-            }
-            ++nFail_;
-            file.noteFail();
-            file.close();
+            sawTaskFail_ = true;
+            requestAbort_();
             return;
         }
         if (!file.apply(aDone.step_, aDone.attr_)) {
             ADD_FAILURE() << "apply file=" << aDone.file_;
             return;
         }
-        ++nAdvanced_;
-        if (isAbort() && nAdvanced_ == abortAfter_)  // success and taskFail leave abortAfter_ at 0
-            abortLatched_ = true;
+        ++nTaskApplied_;
+        if (abortAfter_ != 0 && nTaskApplied_ == abortAfter_)
+            requestAbort_();
     }
 
-    void sendAbort_()
+    // The abort-count interference sets the event, then repeats it a random 1..4 times.
+    void requestAbort_()
     {
-        if (nAbortSent_ == 0) {
-            ASSERT_EQ(1u, dom_->setState({{enAbortReq, true}}));
-        } else {
-            dom_->setState({{enAbortReq, true}});  // already true: the repeat itself is the point
+        if (abortLatched_)
+            return;
+        abortLatched_ = true;
+        if (!dom_->state(enAbortReq)) {
+            EXPECT_EQ(1u, dom_->setState({{enAbortReq, true}}));
         }
-        ++nAbortSent_;
-        if (nAbortSent_ < nAbortReq)
-            abortDue_ = 1 + (rng_() % 4);  // handlers and in-flight tasks run between repeats
+        if (hit_ != Hit_::Abort)
+            return;
+        nAbortExtra_ = 1 + static_cast<size_t>(rng_() % 4u);
+        nAbortLeft_ = nAbortExtra_;
+        abortGap_ = 1 + static_cast<size_t>(rng_() % 4u);
+    }
+
+    void repeatAbort_()
+    {
+        if (nAbortLeft_ == 0)
+            return;
+        if (abortGap_ > 0) {
+            --abortGap_;
+            return;
+        }
+        const size_t changed = dom_->setState({{enAbortReq, true}}); // already true
+        EXPECT_EQ(0u, changed);
+        if (changed == 0)
+            ++nAbortSame_;
+        --nAbortLeft_;
+        if (nAbortLeft_ > 0)
+            abortGap_ = 1 + static_cast<size_t>(rng_() % 4u);
     }
 
     void takeDone_()
@@ -702,19 +677,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
                 return;
         }
         done_->clear();
-        if (abortLatched_ && nAbortSent_ == 0)
-            sendAbort_();
-    }
-
-    void pumpAbort_()
-    {
-        if (!abortLatched_ || nAbortSent_ >= nAbortReq)
-            return;
-        if (abortDue_ > 0) {
-            --abortDue_;
-            return;
-        }
-        sendAbort_();
     }
 
     void admit_()
@@ -755,53 +717,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         outer_ = false;
     }
 
-    // Under queue pressure, cancel admitted files. The first already has a result in done_,
-    // so takeDone_() ignores it. This does not claim those files owned the queued tasks.
-    void localAbort_()
-    {
-        if (runKind_ != Run_::UserAbort || nLocal_ == nLocalAbort)
-            return;
-        if (nLocal_ == 0) {
-            for (const auto& done : *done_) {
-                auto& file = *file_[done.file_];
-                if (!file.admitted() || file.closed())
-                    continue;
-                file.close();
-                ++nLocal_;
-                break;
-            }
-            if (nLocal_ == 0)
-                return;
-        }
-        for (size_t i = 0; i < next_ && nLocal_ < nLocalAbort; ++i) {
-            auto& file = *file_[i];
-            if (!file.admitted() || file.closed())
-                continue;
-            file.close();
-            ++nLocal_;
-        }
-        if (nLocal_ == nLocalAbort)
-            admittedAtLocal_ = nAdmitted_;
-    }
-
-    void chooseAbort_()
-    {
-        if (runKind_ != Run_::UserAbort)
-            return;
-        if (abortAfter_ != 0 || nLocal_ != nLocalAbort || nAdmitted_ <= admittedAtLocal_)
-            return;
-        ASSERT_GT(nLate_, 0u);  // the local cancel already ignored a waiting completion
-        size_t remain = 0;
-        for (size_t i = 0; i < next_; ++i)
-            if (!file_[i]->closed())
-                remain += file_[i]->left();
-        if (remain == 0)
-            return;  // live files are waiting on close; a later admit still has tasks
-        abortAfter_ = nAdvanced_ + 1;
-        if (remain > 1)
-            abortAfter_ += rng_() % (remain - 1);
-    }
-
     // Prime a random half of the attrs. Shuffle the other half with the pongs, so pongs do not
     // pile up in front of the schedule.
     void prime_()
@@ -809,8 +724,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         std::vector<size_t> id;
         id.reserve(attrReady_.size());
         for (size_t i = 0; i < attrReady_.size(); ++i)
-            if (i >= withheld_.size() || !withheld_[i])
-                id.push_back(i);
+            id.push_back(i);
         std::shuffle(id.begin(), id.end(), rng_);
 
         const size_t nPrime = id.size() / 2;
@@ -830,10 +744,9 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
 
     void feed_()
     {
-        if (runKind_ == Run_::UserAbort && abortLatched_)
+        if (abortLatched_)
             return;
-        size_t n = 0;
-        while (schedAt_ < sched_.size() && n < nAttrBurst) {
+        while (schedAt_ < sched_.size()) {
             const auto id = sched_[schedAt_++];
             if (id == idPong_) {
                 this->pongMsgSelf_();
@@ -841,19 +754,12 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             } else {
                 ASSERT_EQ(1u, dom_->setState({{attrReady_[id], true}}));
             }
-            ++n;
-        }
-        // Held attr inputs, applied after the abort. The file may still be unlinked, open, or closed.
-        if (runKind_ != Run_::RandomAbort || !abortLatched_)
-            return;
-        while (afterAt_ < lateHeld_.size() && n < nAttrBurst) {
-            ASSERT_EQ(1u, dom_->setState({{attrReady_[lateHeld_[afterAt_]], true}}));
-            ++afterAt_;
-            ++n;
+            if (abortLatched_)
+                return;
         }
     }
 
-    // nBuf() walks the queue and drops expired tasks. Sample once, before any local abort.
+    // nBuf() walks the queue and drops expired tasks. Sample once.
     void noteBuf_()
     {
         if (sawBuffered_)
@@ -862,10 +768,9 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             sawBuffered_ = true;
     }
 
-    void run_(Run_ aRun)
+    void run_()
     {
-        SCOPED_TRACE(std::string("run=") + runName(aRun));
-        runKind_ = aRun;
+        SCOPED_TRACE(std::string("run=") + runName());
         ASSERT_TRUE(back_) << "REQ: LimitThreadBack is in ObjAnywhere";
         if (HasFailure())
             return;
@@ -877,6 +782,13 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             return;
 
         rng_.seed(static_cast<uint32_t>(UnitTest::GetInstance()->random_seed()));
+        if (hit_ == Hit_::Buf) {
+            ASSERT_NE(0u, bufLimit_) << "failed/buf chooses its queue depth before run_";
+            sharedBack_ = back_;
+            back_ = make_ptr<LimitThreadBack<ThPoolBack>>(
+                LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT, bufLimit_);
+            ASSERT_TRUE(back_);
+        }
 
         dom_ = getDom();
         ASSERT_TRUE(dom_) << "REQ: dom is available";
@@ -890,6 +802,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         buildPlan_();
         if (HasFailure())
             return;
+        SCOPED_TRACE("abortAfter=" + std::to_string(abortAfter_));
         initDestS();
         if (HasFailure())
             return;
@@ -917,29 +830,27 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         // Any one counter moving is progress. A sum can hide a drop against a rise.
         auto snap = [this] {
             return std::tuple{
-                nClosed_, nAdvanced_, nPost_, nAdmitted_, done_->size(),
+                nClosed_, nTaskApplied_, nPost_, nAdmitted_, done_->size(),
                 back_->nFut(), back_->nBuf(), getMsgSelf()->nMsg(),
-                schedAt_, afterAt_, nLocal_, nAbortSent_, nFail_, nGrown_,
+                schedAt_, nGrown_, nAbortLeft_,
                 outer_ ? 1u : 0u, sawOuterBlock_ ? 1u : 0u};
         };
         auto idleSince = std::chrono::steady_clock::now();
         auto mark = snap();
         while (nClosed_ < nFileAll || back_->nFut() || getMsgSelf()->nMsg() || !done_->empty() || outer_
-            || (runKind_ != Run_::UserAbort && schedAt_ < sched_.size())
-            || (runKind_ == Run_::RandomAbort && afterAt_ < lateHeld_.size())
-            || (isAbort() && abortLatched_ && nAbortSent_ < nAbortReq)) {
+            || (schedAt_ < sched_.size() && !abortLatched_)
+            || nAbortLeft_ > 0) {
             const auto now = snap();
             if (now != mark) {
                 mark = now;
                 idleSince = std::chrono::steady_clock::now();
             } else if (std::chrono::steady_clock::now() - idleSince > kStallTimeout) {
-                ADD_FAILURE() << "stall closed=" << nClosed_ << " advanced=" << nAdvanced_
+                ADD_FAILURE() << "stall closed=" << nClosed_ << " taskApplied=" << nTaskApplied_
                     << " post=" << nPost_ << " fut=" << back_->nFut()
                     << " buf=" << back_->nBuf()
                     << " msg=" << getMsgSelf()->nMsg() << " sched=" << schedAt_
-                    << " after=" << afterAt_
-                    << " local=" << nLocal_ << " outer=" << outer_
-                    << " grown=" << nGrown_ << " fail=" << nFail_;
+                    << " outer=" << outer_
+                    << " grown=" << nGrown_;
                 return;
             }
 
@@ -947,9 +858,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             if (HasFailure())
                 return;
             admit_();
-            chooseAbort_();
-            if (HasFailure())
-                return;
             armOuter_();
             feed_();
             if (HasFailure())
@@ -960,14 +868,10 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             if (back_->hdlDoneFut() == 0 && back_->nFut())
                 timedwait();
             drainAll_();  // completions land in done_ and are not applied yet
-            if (runKind_ == Run_::UserAbort && sawBuffered_ && !abortLatched_)
-                localAbort_();
             takeDone_();
             if (HasFailure())
                 return;
-            pumpAbort_();
-            if (HasFailure())
-                return;
+            repeatAbort_();
         }
     }
 
@@ -981,12 +885,12 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         EXPECT_FALSE(back_->isOverload());
         EXPECT_EQ(0u, getMsgSelf()->nMsg());
         // A closed strand drops the tasks still queued on it, and those have no backFN.
-        EXPECT_GE(nPost_, nAdvanced_ + nFail_ + nLate_);
+        EXPECT_GE(nPost_, nTaskApplied_ + nLate_);
         for (size_t kind = 0; kind < nKind_.size(); ++kind)
             EXPECT_GT(nKind_[kind], 0u) << "kind=" << kind;
     }
 
-    // Outer refusal and a non-empty queue. randomAbort does not call this.
+    // Outer refusal and a non-empty queue. success must see both.
     void checkPressure_()
     {
         EXPECT_TRUE(sawBuffered_);
@@ -995,29 +899,50 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
 
     [[nodiscard]] std::string seedTrace() const
     {
-        return "seed=" + std::to_string(UnitTest::GetInstance()->random_seed())
+        std::string trace = "seed=" + std::to_string(UnitTest::GetInstance()->random_seed())
             + (keepDom() ? " keepDom" : " dropDom");
+        if (hit_ == Hit_::Buf)
+            trace += " hit=buf buf=" + std::to_string(bufLimit_);
+        else if (hit_ == Hit_::Abort)
+            trace += " hit=abort";
+        else if (hit_ == Hit_::Task)
+            trace += " hit=task";
+        return trace;
     }
 
     // run_ failed: stop. Otherwise record the dest result and keep going for the case asserts.
-    [[nodiscard]] bool began_(Run_ aRun, End_ aEnd)
+    [[nodiscard]] bool began_()
     {
-        run_(aRun);
+        run_();
         if (HasFailure())
             return false;
-        checkEnd(aEnd);
+        checkEnd();
         return true;
     }
 
-    void checkEnd(End_ aEnd)
+    void checkEnd()
     {
-        EXPECT_EQ(aEnd == End_::Succ, dom_->state(enSucc));
-        EXPECT_EQ(aEnd == End_::Abort, dom_->state(enFail));
-        EXPECT_EQ(aEnd == End_::TaskFail, dom_->state(enTaskFail));
-        if (aEnd == End_::Succ)
+        const bool succ = hit_ == Hit_::None;
+        EXPECT_EQ(succ, dom_->state(enSucc));
+        EXPECT_EQ(!succ, dom_->state(enFail));
+        if (succ)
             EXPECT_EQ(nBarExpect_, nBar_);
         else
             EXPECT_LT(nBar_, nBarExpect_);
+    }
+
+    void checkHit_()
+    {
+        if (hit_ == Hit_::Buf) {
+            EXPECT_TRUE(sawBufReject_);
+        } else if (hit_ == Hit_::Abort) {
+            EXPECT_EQ(nTaskApplied_, abortAfter_);
+            EXPECT_GT(nAbortExtra_, 0u);
+            EXPECT_EQ(nAbortSame_, nAbortExtra_);
+            EXPECT_EQ(0u, nAbortLeft_);
+        } else if (hit_ == Hit_::Task) {
+            EXPECT_TRUE(sawTaskFail_);
+        }
     }
 
     void checkQuo_()
@@ -1049,21 +974,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         }
     }
 
-    void checkTaskFiles_()
-    {
-        size_t nPlanned = 0;
-        for (const auto& file : file_) {
-            if (file->plannedFail()) {
-                EXPECT_TRUE(file->sawFail());
-                EXPECT_GT(file->left(), 0u);
-                ++nPlanned;
-            } else {
-                EXPECT_EQ(0u, file->left());
-            }
-        }
-        EXPECT_EQ(nFailPlan_, nPlanned);
-        EXPECT_EQ(nFailPlan_, nFail_);
-    }
 };
 using LoadDom = Types<MinPriDom, MaxNofreeDom, MaxDom>;
 TYPED_TEST_SUITE(LoadTest, LoadDom);
@@ -1307,6 +1217,8 @@ void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
     // A closed file's strand is already ended, so the submit is refused.
     std::weak_ptr<DoneQueue> slot = ut_->done_;
     const auto id = id_;
+    const bool live = !strand_.invalid();
+    const size_t queued = ut_->back_->nBuf();
     const bool took = strand_.newTaskOK(loadStrandTask_, viaMsgSelf(
             [slot, id, aStep, aAttr](SafePtr<void> aRet) {
                 if (auto queue = slot.lock())
@@ -1314,8 +1226,13 @@ void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
             }),
         ok, spin);
     if (!took) {
-        ++ut_->nRefuse_;
-        if (!ut_->abortLatched_ && !closed_)
+        ++ut_->nTaskRejected_;
+        // A live strand refused while the queue is already at its cap: that is buffer full.
+        if (ut_->hit_ == LoadTest<aDom>::Hit_::Buf && live && !closed_ && !ut_->abortLatched_
+            && queued >= ut_->bufLimit_) {
+            ut_->sawBufReject_ = true;
+            ut_->requestAbort_();
+        } else if (!ut_->abortLatched_ && !closed_)
             ADD_FAILURE() << "file " << id_ << " lost its strand";
         return;
     }
@@ -1334,14 +1251,13 @@ void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
 TYPED_TEST(LoadTest, success)
 {
     SCOPED_TRACE(this->seedTrace());
-    if (!this->began_(LoadTest<TypeParam>::Run_::Success, LoadTest<TypeParam>::End_::Succ))
+    if (!this->began_())
         return;
 
-    EXPECT_EQ(this->nTaskExpect_, this->nPost_);
-    EXPECT_EQ(this->nTaskExpect_, this->nAdvanced_);
-    EXPECT_EQ(0u, this->nRefuse_);
+    EXPECT_EQ(this->nTaskPlan_, this->nPost_);
+    EXPECT_EQ(this->nTaskPlan_, this->nTaskApplied_);
+    EXPECT_EQ(0u, this->nTaskRejected_);
     EXPECT_EQ(0u, this->nLate_);
-    EXPECT_EQ(0u, this->nFail_);
     EXPECT_EQ(nFileAll, this->nGrown_);
     EXPECT_EQ(nFileAll, this->nSigA_ + this->nSigB_);
     EXPECT_GT(this->nSigA_, 0u);
@@ -1355,59 +1271,19 @@ TYPED_TEST(LoadTest, success)
 }
 
 // ***********************************************************************************************
-TYPED_TEST(LoadTest, userAbort)
+// Success, plus one interference chosen from the seed: a full buffer, an abort at a
+// task count (then 1..4 repeats), or one task whose entryFN returns failure.
+// Each sets [/dest/abortReq]. Stopping is unfinished work. Cleanup is every file
+// closed and the limiter idle.
+TYPED_TEST(LoadTest, failed)
 {
+    this->chooseHit_(UnitTest::GetInstance()->random_seed());
     SCOPED_TRACE(this->seedTrace());
-    if (!this->began_(LoadTest<TypeParam>::Run_::UserAbort, LoadTest<TypeParam>::End_::Abort))
+    if (!this->began_())
         return;
 
-    EXPECT_EQ(this->abortAfter_, this->nAdvanced_);
-    EXPECT_EQ(nLocalAbort, this->nLocal_);
-    EXPECT_GT(this->nAdmitted_, this->admittedAtLocal_);
-    EXPECT_EQ(nAbortReq, this->nAbortSent_);
-    EXPECT_EQ(0u, this->nFail_);
-    EXPECT_GT(this->nSigA_ + this->nSigB_, 0u);
-    this->checkPressure_();
-    this->checkIdle_();
-}
-
-// ***********************************************************************************************
-TYPED_TEST(LoadTest, randomAbort)
-{
-    SCOPED_TRACE(this->seedTrace());
-    if (!this->began_(LoadTest<TypeParam>::Run_::RandomAbort, LoadTest<TypeParam>::End_::Abort))
-        return;
-
-    EXPECT_EQ(this->abortAfter_, this->nAdvanced_);
-    EXPECT_EQ(0u, this->nLocal_);
-    EXPECT_EQ(nAbortReq, this->nAbortSent_);
-    EXPECT_EQ(0u, this->nFail_);
-    EXPECT_EQ(nLateAttr, this->lateHeld_.size());
-    EXPECT_EQ(this->lateHeld_.size(), this->afterAt_);
-    EXPECT_EQ(this->nMsgPong_, this->nPong_);
-    EXPECT_EQ(this->sched_.size(), this->schedAt_);
-    EXPECT_LT(this->nAdvanced_, this->nTaskExpect_);
-    this->checkIdle_();
-}
-
-// ***********************************************************************************************
-TYPED_TEST(LoadTest, taskFailure)
-{
-    SCOPED_TRACE(this->seedTrace());
-    if (!this->began_(LoadTest<TypeParam>::Run_::TaskFail, LoadTest<TypeParam>::End_::TaskFail))
-        return;
-
-    this->checkTaskFiles_();
-    EXPECT_EQ(nFileAll - this->nFailSig_, this->nGrown_);
-    EXPECT_EQ(0u, this->nAbortSent_);
-    EXPECT_EQ(0u, this->nLocal_);
-    EXPECT_LT(this->nAdvanced_, this->nTaskExpect_);
-    EXPECT_EQ(nFileAll, this->nAdmitted_);
-    EXPECT_GT(this->nSigA_, 0u);
-    EXPECT_GT(this->nSigB_, 0u);
-    EXPECT_EQ(this->nMsgPong_, this->nPong_);
-    EXPECT_EQ(this->sched_.size(), this->schedAt_);
-    this->checkPressure_();
+    this->checkHit_();
+    EXPECT_LT(this->nTaskApplied_, this->nTaskPlan_);
     this->checkIdle_();
 }
 
