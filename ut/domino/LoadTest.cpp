@@ -18,6 +18,7 @@
 // * one shared file: the first subscriber starts the only task; a busy subscriber waits;
 //   one subscriber arrives after it is done and is told immediately
 // * half of the attr inputs are already waiting; each turn feeds a small shuffled batch, with pongs
+//   . attr 0 stays false until its link samples it, so one dep-first survives a slow pool
 //   . success must see both orders: input already true when the attr link is made, and the link
 //     made while the input is still false
 // * an attr task starts only after its sig is done and its own input has arrived
@@ -772,17 +773,18 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         outer_ = false;
     }
 
-    // Prime a random half of the attrs. Shuffle the other half with the pongs, so pongs do not
-    // pile up in front of the schedule.
+    // Prime a random half. Shuffle the other half with the pongs, so pongs do not
+    // pile up in front of the schedule. Attr 0 is sub 0 file 0 (Check, at least one
+    // attr). It stays off this schedule until linkAttrs_ has sampled it.
     void prime_()
     {
         std::vector<size_t> id;
         id.reserve(attrReady_.size());
-        for (size_t i = 0; i < attrReady_.size(); ++i)
+        for (size_t i = 1; i < attrReady_.size(); ++i)
             id.push_back(i);
         std::shuffle(id.begin(), id.end(), rng_);
 
-        const size_t nPrime = id.size() / 2;
+        const size_t nPrime = attrReady_.size() / 2;
         Domino::SimuEvents waiting;
         for (size_t i = 0; i < nPrime; ++i)
             waiting.emplace(attrReady_[id[i]], true);
@@ -790,7 +792,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             ASSERT_EQ(waiting.size(), dom_->setState(waiting));
         }
 
-        sched_.reserve((id.size() - nPrime) + nMsgPong_);
+        sched_.reserve((id.size() - nPrime) + nMsgPong_ + 1);
         for (size_t i = nPrime; i < id.size(); ++i)
             sched_.push_back(id[i]);
         sched_.insert(sched_.end(), nMsgPong_, idPong_);
@@ -1256,6 +1258,9 @@ bool LoadTest<aDom>::SFile::linkAttrs_(bool aJoinCloses)
                 post_(Step_::Attr, attr);
             }))
             return false;
+        // Held out of prime_(). False at the sample above; feed it only after that.
+        if (plan_->attrBase_ + attr == 0)
+            ut_->sched_.push_back(0);
         const auto done = enAttrDone(sub_, file_, attr);
         joined.emplace(done, true);
         if (!ut_->okBar(done))
