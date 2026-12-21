@@ -26,7 +26,8 @@ set(_cxx_std  cxx_std_17)  # 17 since "if constexpr()"
 
 if(ci  STREQUAL  "cov")
     message(STATUS "ci=cov: coverage; valgrind needs -g -fno-omit-frame-pointer")
-    add_compile_options(--coverage -fPIC -O0 -fprofile-abs-path -g)  # gcov + valgrind req
+    # atomic: plain gcov RMW loses counts when threaded tests run concurrently
+    add_compile_options(--coverage -fPIC -O0 -fprofile-abs-path -fprofile-update=atomic -g)  # gcov + valgrind req
     add_link_options(--coverage)                                     # gcov req
     add_compile_definitions(SMART_LOG WITH_HID_LOG)  # more info to debug ci
     # stay on 17, the standard this library promises. GCC 16 with -std=c++26
