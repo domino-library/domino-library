@@ -26,11 +26,11 @@ ThPoolBack::ThPoolBack(size_t aMaxThread)
         thPool_.reserve(aMaxThread);  // not construct any thread
         for (size_t i = 0; i < aMaxThread; ++i)
             thPool_.emplace_back(&ThPoolBack::mt_threadMain_, this);
-    } catch(...) {  // ut can't cover this branch; rare but safer
+    } catch(...) {  // GCOVR_EXCL_START ut can't cover this branch; rare but safer
         clean_();
         EMG("(ThPoolBack) Except=%s when creating nThread=%zu", mt_exceptInfo(), aMaxThread);
         throw;  // break constructor
-    }
+    }  // GCOVR_EXCL_STOP
 }
 
 // ***********************************************************************************************

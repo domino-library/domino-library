@@ -790,6 +790,11 @@ TYPED_TEST(LimitThreadBackTest, zeroBuf_meansMaxBuf_admittedStrandQueues)
     g_blockA.store(false);
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
+    // Queued work leaves the strand once it starts; the same strand can submit again.
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)))
+        << "REQ: the same strand accepts another task after the queue has run";
+    mainJoinAll(limiter);
+    EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_);
 }
 
 TYPED_TEST(LimitThreadBackTest, zeroFly_stillAccepts)
@@ -841,7 +846,8 @@ TYPED_TEST(LimitThreadBackTest, nullBack_refuses)
 }
 
 // A null entry does not run and does not take the caller's object.
-TYPED_TEST(LimitThreadBackTest, nullEntry_keepsArg)
+// failBack_ still owns the result: a throwing callback is caught, and the strand stays usable.
+TYPED_TEST(LimitThreadBackTest, nullEntry_keepsArg_throwIsCaught)
 {
     LimitThreadBack<TypeParam> limiter(1);
     auto strand = limiter.tryStartStrand();
@@ -853,6 +859,7 @@ TYPED_TEST(LimitThreadBackTest, nullEntry_keepsArg)
     EXPECT_TRUE(strand.newTaskOK(nullEntry, [&](SafePtr<void> ret) {
         EXPECT_FALSE(ret);
         called = true;
+        throw 1;
     }, std::move(kept)));
     EXPECT_TRUE(called);
     EXPECT_TRUE(kept);

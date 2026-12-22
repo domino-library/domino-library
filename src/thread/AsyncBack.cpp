@@ -25,10 +25,10 @@ AsyncBack::AsyncBack(size_t aReserve)
         }
         nReserve_ = aReserve;
         fut_backFN_S_.reserve(aReserve);  // capacity only; no task is started
-    } catch(...) {  // ut can't cover this branch; rare but safer
+    } catch(...) {  // GCOVR_EXCL_START ut can't cover this branch; rare but safer
         EMG("(AsyncBack) Except=%s when reserving aReserve=%zu", mt_exceptInfo(), aReserve);
         throw;
-    }
+    }  // GCOVR_EXCL_STOP
 }
 
 // ***********************************************************************************************
