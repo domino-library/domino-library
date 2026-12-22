@@ -53,6 +53,10 @@ Every build passes `-D_GLIBCXX_ASSERTIONS`, so `operator[]` checks `size()` at `
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Reciprocity for Everyone
+
+Fair use must work both ways. E.g., if Anthropic claims it for my work, it should respect it for its own.
+
 ## Maintainer
 
 Primary maintainer: [fchn289](https://github.com/fchn289)
