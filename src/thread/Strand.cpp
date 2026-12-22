@@ -21,7 +21,7 @@ void Strand::endStrand_() noexcept
 // ***********************************************************************************************
 void Strand::rmTakenTasks_() noexcept
 {
-    // rm task taken from buf to flight
+    // rm task taken from buf to fly
     while (!tasks_.empty() && !tasks_.front()->entryFN_)
         tasks_.pop_front();
 }

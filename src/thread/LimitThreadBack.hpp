@@ -47,11 +47,12 @@ template<class aBackType>
 class LimitThreadBack : private aBackType, private Strand::Host
 {
 public:
-    // - aMaxInFlight: in-flight cap, also aBackType's size. 0 -> MAX_IN_FLIGHT
-    //   . at most aMaxInFlight services. A full cap also rejects a new service
-    // - aMaxBuf: queued tasks. 0 -> MAX_BUF
-    //   . suggest aMaxInFlight * avg-task-per-strand: less waste with more strands
-    explicit LimitThreadBack(size_t aMaxInFlight = MAX_IN_FLIGHT, size_t aMaxBuf = MAX_BUF);
+    // - aMaxFly: fly cap, also aBackType's nMaxFly. 0 or above aBackType default -> that default
+    //   . at most aMaxFly services. A full cap also rejects a new service
+    // - aMaxBuf: queued tasks. 0 or > MAX_BUF -> MAX_BUF
+    //   . suggest aMaxFly * avg-task-per-strand: less waste with more strands
+    LimitThreadBack();
+    explicit LimitThreadBack(size_t aMaxFly, size_t aMaxBuf = MAX_BUF);
     ~LimitThreadBack() noexcept;
 
     [[nodiscard]] Strand tryStartStrand() noexcept;      // normal strand
@@ -61,17 +62,19 @@ public:
     void outerOverload(bool aOn) noexcept { outerOverload_ = aOn; }
     [[nodiscard]] bool isOverload() const noexcept;
 
-    using aBackType::nFut;                       // in-flight tasks
+    using aBackType::nFut;                       // submitted, backFN not yet run
+    using aBackType::nFly;                       // not finished yet; not from backFN
+    using aBackType::nMaxFly;                    // fly cap, after aBackType clamp
     [[nodiscard]] size_t nBuf() const noexcept;  // buf tasks
 
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
 
-    static constexpr size_t MAX_IN_FLIGHT = 100;  // same scale as ThPoolBack / AsyncBack defaults
-    static constexpr size_t MAX_BUF = 10'000;
+    static constexpr size_t MAX_BUF = 10'000;  // default and upper bound
 
 private:
     // -------------------------------------------------------------------------------------------
     [[nodiscard]] bool bufFull_() const noexcept override;
+    void fillFromBuf_() noexcept;  // buf -> fly whenever possible
     void newTask_(Strand&, MT_SafeThEntryFN, UsrBackFN) noexcept override;
     void rmStrand_() noexcept override { --nStrand_; }
 
@@ -80,7 +83,7 @@ private:
     const size_t maxBuf_;
 
     size_t nStrand_ = 0;
-    const size_t maxInFlight_;
+    const size_t maxFly_;
     bool outerOverload_ = false;
 
     // ~() clears shared host_ to invalidate all Strands
@@ -89,15 +92,21 @@ private:
 
 // ***********************************************************************************************
 template<class aBackType>
-LimitThreadBack<aBackType>::LimitThreadBack(size_t aMaxInFlight, size_t aMaxBuf)
-    : aBackType(aMaxInFlight == 0 ? MAX_IN_FLIGHT : aMaxInFlight)
-    , maxBuf_(aMaxBuf == 0 ? MAX_BUF : aMaxBuf)
-    , maxInFlight_(aMaxInFlight == 0 ? MAX_IN_FLIGHT : aMaxInFlight)
+LimitThreadBack<aBackType>::LimitThreadBack()
+    : aBackType()
+    , maxBuf_(MAX_BUF)
+    , maxFly_(aBackType::nMaxFly())
+{}
+
+// ***********************************************************************************************
+template<class aBackType>
+LimitThreadBack<aBackType>::LimitThreadBack(size_t aMaxFly, size_t aMaxBuf)
+    : aBackType(aMaxFly)  // aBackType maps 0 or above its default to that default
+    , maxBuf_(aMaxBuf == 0 || aMaxBuf > MAX_BUF ? MAX_BUF : aMaxBuf)
+    , maxFly_(aBackType::nMaxFly())
 {
-    if (aMaxInFlight == 0)
-        WRN("(LimitThreadBack) aMaxInFlight=0 is meaningless, force to " << MAX_IN_FLIGHT);
-    if (aMaxBuf == 0)
-        WRN("(LimitThreadBack) aMaxBuf=0 is meaningless, force to " << MAX_BUF);
+    if (aMaxBuf == 0 || aMaxBuf > MAX_BUF)
+        WRN("(LimitThreadBack) aMaxBuf=" << aMaxBuf << " invalid, force to " << MAX_BUF);
 }
 
 // ***********************************************************************************************
@@ -117,9 +126,21 @@ LimitThreadBack<aBackType>::~LimitThreadBack() noexcept
 template<class aBackType>
 bool LimitThreadBack<aBackType>::bufFull_() const noexcept
 {
-    if (buf_.size() < maxBuf_)  // expired weaks only matter once the list looks full
+    if (this->nFut() + buf_.size() < maxFly_ + maxBuf_)  // quick check
         return false;
-    return nBuf() >= maxBuf_;   // drop them, then decide
+    return this->nFut() + nBuf() >= maxFly_ + maxBuf_;   // slow check: nBuf() garbage collect
+}
+
+// ***********************************************************************************************
+template<class aBackType>
+void LimitThreadBack<aBackType>::fillFromBuf_() noexcept
+{
+    while (!buf_.empty() && this->nFly() < maxFly_) {  // buf -> fly; nFly later since mutex
+        auto task = buf_.front().lock();
+        buf_.pop_front();
+        if (!task)  continue;  // rm invalid tasks (eg Strand over)
+        aBackType::newTask_(std::move(task->entryFN_), std::move(task->backFN_), UniLog::defaultUniLog_);
+    }
 }
 
 // ***********************************************************************************************
@@ -127,14 +148,7 @@ template<class aBackType>
 size_t LimitThreadBack<aBackType>::hdlDoneFut(UniLog& oneLog) noexcept
 {
     const size_t n = aBackType::hdlDoneFut(oneLog);
-    // buf -> in-flight
-    while (this->nFut() < maxInFlight_ && !buf_.empty()) {
-        auto task = buf_.front().lock();
-        buf_.pop_front();
-        if (!task)
-            continue;
-        aBackType::newTask_(std::move(task->entryFN_), std::move(task->backFN_), UniLog::defaultUniLog_);
-    }
+    fillFromBuf_();
     return n;
 }
 
@@ -143,8 +157,8 @@ template<class aBackType>
 bool LimitThreadBack<aBackType>::isOverload() const noexcept
 {
     return outerOverload_
-        || nStrand_ >= maxInFlight_       // inner strand overload
-        || this->nFut() >= maxInFlight_;  // inner task overload
+        || nStrand_ >= maxFly_       // inner strand overload
+        || this->nFut() >= maxFly_;  // inner task overload
 }
 
 // ***********************************************************************************************
@@ -157,20 +171,11 @@ size_t LimitThreadBack<aBackType>::nBuf() const noexcept
 
 // ***********************************************************************************************
 template<class aBackType>
-template<class aUsrEntryFN, class... aEntryArgPack>
-bool LimitThreadBack<aBackType>::newTaskOK(aUsrEntryFN aEntryFN, UsrBackFN aBackFN,
-    aEntryArgPack&&... aEntryArg) noexcept
-{
-    return tryStartStrand().newTaskOK(std::move(aEntryFN), std::move(aBackFN),
-        std::forward<aEntryArgPack>(aEntryArg)...);
-}
-
-// ***********************************************************************************************
-template<class aBackType>
 void LimitThreadBack<aBackType>::newTask_(Strand& aStrand, MT_SafeThEntryFN aEntry, UsrBackFN aBack) noexcept
 {
-    // A free slot runs now. Queued work exists only while every slot is taken, so FIFO holds.
-    if (this->nFut() < maxInFlight_) {
+    fillFromBuf_();  // opt only
+
+    if (buf_.empty() && this->nFly() < maxFly_) {
         aBackType::newTask_(std::move(aEntry), std::move(aBack), UniLog::defaultUniLog_);
         return;
     }
@@ -200,6 +205,16 @@ void LimitThreadBack<aBackType>::newTask_(Strand& aStrand, MT_SafeThEntryFN aEnt
 
 // ***********************************************************************************************
 template<class aBackType>
+template<class aUsrEntryFN, class... aEntryArgPack>
+bool LimitThreadBack<aBackType>::newTaskOK(aUsrEntryFN aEntryFN, UsrBackFN aBackFN,
+    aEntryArgPack&&... aEntryArg) noexcept
+{
+    return tryStartStrand().newTaskOK(std::move(aEntryFN), std::move(aBackFN),
+        std::forward<aEntryArgPack>(aEntryArg)...);
+}
+
+// ***********************************************************************************************
+template<class aBackType>
 Strand LimitThreadBack<aBackType>::tryStartStrand() noexcept
 {
     if (isOverload() || !hostLink_)
@@ -215,17 +230,4 @@ Strand LimitThreadBack<aBackType>::tryStartStrand() noexcept
 // YYYY-MM-DD  Who       v)Modification Description
 // ..........  .........   .......................................................................
 // 2026-11-23  CSZ       1)create
-// 2026-12-15  CSZ       - buf_ is a weak State per task; nBuf_ counts the live ones
-// 2026-12-16  CSZ       - buf_ is a weak Task; a dead strand expires it, a full buffer scans
-// 2026-12-16  CSZ       - task destructors must not reenter the limiter
-// 2026-12-16  CSZ       - taken_ only retires a strand's own task; the FIFO keeps expired weaks
-// 2026-12-16  CSZ       - canAccept_ reaps a full-looking queue; drain_ locks the front weak in place
-// 2026-12-16  CSZ       - non-reentrant: no busy flag, no second overload check, hdlDoneFut drains
-// 2026-12-16  CSZ       - one admission_(); overload ignores the queue, a full cap already covers it
-// 2026-12-17  CSZ       - drain_ moves entryFN_; no taken_ flag
-// 2026-12-17  CSZ       - aMaxBuf=0 is MAX_BUF; newTaskOK_() runs or queues
-// 2026-12-17  CSZ       - newTaskOK() is a one-task Strand
-// 2026-12-17  CSZ       - newTaskOK false only when aBackFN is empty; failure is backFN(nullptr)
-// 2026-12-17  CSZ       - drain_ is fillSlots_: stop when every execution slot is taken
-// 2026-12-17  CSZ       - fillSlots_ and dispatch_ are inlined; hdlDoneFut submits the buf
 // ***********************************************************************************************

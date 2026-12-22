@@ -18,35 +18,16 @@ namespace rlib
 AsyncBack::AsyncBack(size_t aReserve)
 {
     try {
-        if (aReserve == 0)
+        if (aReserve == 0 || aReserve > RESERVE_ASYNC)
         {
-            WRN("!!! aReserve=0 is meaningless, force to " << RESERVE_ASYNC);
+            WRN("!!! aReserve=" << aReserve << " invalid, force to " << RESERVE_ASYNC);
             aReserve = RESERVE_ASYNC;
         }
+        nReserve_ = aReserve;
         fut_backFN_S_.reserve(aReserve);  // capacity only; no task is started
     } catch(...) {  // ut can't cover this branch; rare but safer
         EMG("(AsyncBack) Except=%s when reserving aReserve=%zu", mt_exceptInfo(), aReserve);
         throw;
-    }
-}
-
-// ***********************************************************************************************
-void AsyncBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLog&) noexcept
-{
-    try {
-        // PRE: newTaskOK() passed a valid entry and aBackFN.
-        // Grow first. push_back after async() must not allocate: if it threw, ~future would
-        // block until the task finished, and mt_nDoneFut_ would stay one ahead with no backFN.
-        // Pass &mt_nDoneFut_, not this: this would let the worker touch main-thread members.
-        // ~future from std::async waits out that worker, so the thread cannot outlive this object.
-        if (fut_backFN_S_.size() == fut_backFN_S_.capacity())
-            fut_backFN_S_.reserve(fut_backFN_S_.size() * 2 + 1);
-        // Launch before moving aBackFN. A throw here still owns the callback.
-        auto launched = async(launch::async, &AsyncBack::mt_thMain_, std::move(mt_aEntryFN), std::ref(mt_nDoneFut_));
-        fut_backFN_S_.push_back(MT_AsyncTaskInfo{std::move(aBackFN), std::move(launched)});
-    } catch(...) {  // reserve or async() failed before a task was kept
-        EMG("(AsyncBack) except=%s to create new thread!!!", mt_exceptInfo());
-        failBack_(aBackFN);  // null = the launch failed
     }
 }
 
@@ -110,9 +91,23 @@ SafePtrOver<void> AsyncBack::mt_thMain_(MT_SafeThEntryFN mt_aEntryFN, std::atomi
 }
 
 // ***********************************************************************************************
-size_t AsyncBack::nFut() const noexcept
+void AsyncBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLog&) noexcept
 {
-    return fut_backFN_S_.size();
+    try {
+        // PRE: newTaskOK() passed a valid entry and aBackFN.
+        // Grow first. push_back after async() must not allocate: if it threw, ~future would
+        // block until the task finished, and mt_nDoneFut_ would stay one ahead with no backFN.
+        // Pass &mt_nDoneFut_, not this: this would let the worker touch main-thread members.
+        // ~future from std::async waits out that worker, so the thread cannot outlive this object.
+        if (fut_backFN_S_.size() == fut_backFN_S_.capacity())
+            fut_backFN_S_.reserve(fut_backFN_S_.size() * 2 + 1);
+        // Launch before moving aBackFN. A throw here still owns the callback.
+        auto launched = async(launch::async, &AsyncBack::mt_thMain_, std::move(mt_aEntryFN), std::ref(mt_nDoneFut_));
+        fut_backFN_S_.push_back(MT_AsyncTaskInfo{std::move(aBackFN), std::move(launched)});
+    } catch(...) {  // reserve or async() failed before a task was kept
+        EMG("(AsyncBack) except=%s to create new thread!!!", mt_exceptInfo());
+        failBack_(aBackFN);  // null = the launch failed
+    }
 }
 
 }  // namespace

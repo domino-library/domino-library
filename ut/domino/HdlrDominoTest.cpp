@@ -6,11 +6,17 @@
  */
 // ***********************************************************************************************
 #include <gmock/gmock.h>
+#include <atomic>
 #include <memory>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
 
+#include "AsyncBack.hpp"
+#include "HdlrDomino.hpp"
+#include "LimitThreadBack.hpp"
+#include "MT_PingMainTH.hpp"
+#include "ThPoolBack.hpp"
 #include "UtInitObjAnywhere.hpp"
 
 using std::set;
@@ -668,4 +674,95 @@ REGISTER_TYPED_TEST_SUITE_P(NofreeHdlrDominoTest
 );
 using AnyNofreeHdlrDom = Types<MinHdlrDom, MinMhdlrDom, MinPriDom, MaxNofreeDom>;
 INSTANTIATE_TYPED_TEST_SUITE_P(PARA, NofreeHdlrDominoTest, AnyNofreeHdlrDom);
+
+// ***********************************************************************************************
+// The business object owns the Strand. Handlers are its functions. Domino only runs them.
+// ***********************************************************************************************
+namespace
+{
+std::atomic<int> g_unexpectedEntries{0};
+
+SafePtrOver<void> unexpectedEntry()
+{
+    g_unexpectedEntries.fetch_add(1);
+    return make_over<bool>(true);
+}
+UsrBackFN unexpectedBack()
+{
+    return [](SafePtr<void>) { ADD_FAILURE() << "REQ: a refusal does not call backFN"; };
+}
+
+struct StrandOwner {
+    Strand strand_{};
+    explicit StrandOwner(Strand aStrand) : strand_(std::move(aStrand)) {}
+};
+
+template<class aBack>
+struct UserServiceTest : UtInitObjAnywhere
+{
+    UserServiceTest() { mt_getMainTH(); }
+};
+using ServiceBacks = Types<ThPoolBack, AsyncBack>;
+TYPED_TEST_SUITE(UserServiceTest, ServiceBacks);
+
+// A handler already posted for owner A submits on A's strand, even if B is admitted before it runs.
+TYPED_TEST(UserServiceTest, GOLD_queuedHdlr_keepsTheUserWhoPostedIt)
+{
+    using Dom = HdlrDomino<Domino>;
+    g_unexpectedEntries.store(0);
+    LimitThreadBack<TypeParam> limiter(1, 4);
+    Dom dom(this->uniLogName());
+    ASSERT_TRUE(dom.setPrev("Query", {{"Login", true}}) != Domino::D_EVENT_FAILED_RET);
+
+    StrandOwner first(limiter.tryStartStrand());
+    ASSERT_FALSE(first.strand_.invalid());
+    bool ran = false;
+    bool took = true;
+    ASSERT_NE(Domino::D_EVENT_FAILED_RET, dom.setHdlr("Query", [&] {
+        ran = true;
+        took = first.strand_.newTaskOK(unexpectedEntry, unexpectedBack());
+    }));
+    ASSERT_EQ(1u, dom.setState({{"Login", true}}));
+    EXPECT_FALSE(ran);
+    ASSERT_GT(getMsgSelf()->nMsg(), 0u);
+
+    first.strand_ = {};
+    StrandOwner second(limiter.tryStartStrand());
+    ASSERT_FALSE(second.strand_.invalid());
+    while (getMsgSelf()->nMsg())
+        getMsgSelf()->handleAllMsg();
+
+    EXPECT_TRUE(ran);
+    EXPECT_FALSE(took) << "REQ: A's handler does not submit on B";
+    EXPECT_FALSE(second.strand_.invalid());
+    EXPECT_EQ(0, g_unexpectedEntries.load());
+}
+
+// Drop the handler, then the owner. The queued message keeps only a weak callback, so it does not run.
+TYPED_TEST(UserServiceTest, GOLD_dropOwner_queuedHdlrDoesNotRun)
+{
+    using Dom = HdlrDomino<Domino>;
+    LimitThreadBack<TypeParam> limiter(1, 4);
+    Dom dom(this->uniLogName());
+    int hits = 0;
+    auto owner = std::make_unique<StrandOwner>(limiter.tryStartStrand());
+    ASSERT_FALSE(owner->strand_.invalid());
+    ASSERT_NE(Domino::D_EVENT_FAILED_RET, dom.setHdlr("Go", [&hits] { ++hits; }));
+    ASSERT_EQ(1u, dom.setState({{"Go", true}}));
+    EXPECT_EQ(0, hits);
+    ASSERT_GT(getMsgSelf()->nMsg(), 0u);
+
+    ASSERT_TRUE(dom.rmOneHdlrOK("Go"));
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: removing the handler keeps the strand";
+    owner.reset();
+    auto next = limiter.tryStartStrand();
+    ASSERT_FALSE(next.invalid()) << "REQ: destroying the owner frees its strand";
+    while (getMsgSelf()->nMsg())
+        getMsgSelf()->handleAllMsg();
+
+    EXPECT_EQ(0, hits) << "REQ: a removed handler does not run after its owner is gone";
+    EXPECT_FALSE(next.invalid()) << "REQ: the queued message does not end the new strand";
+}
+
+}  // namespace
 }  // namespace

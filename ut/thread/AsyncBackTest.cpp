@@ -42,10 +42,11 @@ TEST_F(AsyncBackTest, bugFix_nDoneFut_before_futureReady)
     EXPECT_EQ(0u, threadBack_.mt_nDoneFut().load());
 }
 
-TEST_F(AsyncBackTest, bugFix_hugeCap_throws)
+TEST_F(AsyncBackTest, hugeCap_forcesDefault)
 {
-    ASSERT_GT(size_t(-1), (std::vector<MT_AsyncTaskInfo>{}.max_size()));
-    EXPECT_THROW(AsyncBack{size_t(-1)}, std::length_error);
+    AsyncBack back(size_t(-1));
+    EXPECT_EQ(AsyncBack{}.nMaxFly(), back.nMaxFly())
+        << "REQ: above default is forced to the default reserve";
 }
 
 }  // namespace

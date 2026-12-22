@@ -88,10 +88,11 @@ TEST_F(ThPoolBackTest, dtor_discards_finished_and_queued_backFN)
 }
 
 // ***********************************************************************************************
-TEST_F(ThPoolBackTest, bugFix_hugeCap_throws)
+TEST_F(ThPoolBackTest, hugeCap_forcesDefault)
 {
-    ASSERT_GT(size_t(-1), (std::vector<std::thread>{}.max_size()));
-    EXPECT_THROW((ThPoolBack{size_t(-1)}), std::length_error);
+    ThPoolBack pool(size_t(-1));
+    EXPECT_EQ(ThPoolBack{}.nMaxFly(), pool.nMaxFly())
+        << "REQ: above default is forced to the default pool size";
 }
 
 }  // namespace

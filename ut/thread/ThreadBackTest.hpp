@@ -464,7 +464,7 @@ TEST_F(THREAD_BACK_TEST, hdlDoneFut_doesNotDrain_taskSubmittedByBackFN)
             )) << "REQ: backFN may submit";
             if (threadBack_.nFut() != 1)
             {
-                ADD_FAILURE() << "precond: only the nested task is in flight";
+                ADD_FAILURE() << "precond: only the nested task is flying";
                 return;
             }
             threadBack_.waitAllFut_forUt();  // nested entry has published; its backFN has not run
@@ -477,7 +477,7 @@ TEST_F(THREAD_BACK_TEST, hdlDoneFut_doesNotDrain_taskSubmittedByBackFN)
         timedwait();
     EXPECT_EQ(1u, nHandled) << "REQ: this call handles only the task it already had";
     EXPECT_EQ(0, nested.load());
-    EXPECT_EQ(1u, threadBack_.nFut()) << "REQ: nested task still in flight";
+    EXPECT_EQ(1u, threadBack_.nFut()) << "REQ: nested task still flying";
 
     while ((nHandled = threadBack_.hdlDoneFut()) == 0)
         timedwait();

@@ -37,7 +37,7 @@
 //
 // - Use-safe: yes with condition:
 //   . not support TOO many threads (used-up thread resource; impossible in most/normal cases)
-//     . does not cap how many async tasks are in flight; LimitThreadBack does that
+//     . does not cap how many async tasks are flying; LimitThreadBack does that
 //   . lower performance than eg thread pool (but simpler impl than thread pool)
 //   . no duty to any unsafe behavior of MT_SafeThEntryFN & UsrBackFN
 // - MT safe:
@@ -65,23 +65,28 @@ struct MT_AsyncTaskInfo {
 class AsyncBack : public ThreadBack
 {
 public:
-    // @param aReserve: fut_backFN_S_ capacity. 0(warning, then to RESERVE_ASYNC)
+    // @param aReserve: fut_backFN_S_ capacity. 0 or > RESERVE_ASYNC -> RESERVE_ASYNC (warning)
     explicit AsyncBack(size_t aReserve = RESERVE_ASYNC) noexcept(false);
     ~AsyncBack() noexcept;
 
     using ThreadBack::newTaskOK;  // fn, back, args...
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
-    [[nodiscard]] size_t nFut() const noexcept override;
+
+    [[nodiscard]] size_t nFly() const noexcept { return fut_backFN_S_.size() - mt_nDoneFut_.load(std::memory_order_acquire); }
+    [[nodiscard]] size_t nFut() const noexcept override { return fut_backFN_S_.size(); }
+    [[nodiscard]] size_t nMaxFly() const noexcept { return nReserve_; }  // after clamp to RESERVE_ASYNC
 
 protected:
     void newTask_(MT_SafeThEntryFN, UsrBackFN, UniLog& = UniLog::defaultUniLog_) noexcept override;
 private:
+    // -------------------------------------------------------------------------------------------
     static SafePtrOver<void> mt_thMain_(MT_SafeThEntryFN, std::atomic<size_t>&) noexcept;  // runs in new thread
-    static constexpr size_t  RESERVE_ASYNC = 100;  // default capacity; not an in-flight cap
+    static constexpr size_t  RESERVE_ASYNC = 100;  // default capacity; not a fly cap
 
     // mt_nDoneFut_ BEFORE fut_backFN_S_: ~future joins the worker, which may still touch the count
     std::atomic<size_t> mt_nDoneFut_ = 0;
     std::vector<MT_AsyncTaskInfo> fut_backFN_S_;  // keep each future until its task is finished
+    size_t nReserve_ = 0;  // constructor size; capacity may grow later
 
 #ifdef IN_ALL_UT
 public:

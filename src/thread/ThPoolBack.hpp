@@ -34,7 +34,7 @@ namespace rlib
 class ThPoolBack : public ThreadBack
 {
 public:
-    // @param aMaxThread: thread pool size; 0 -> MAX_THREAD (with warning)
+    // @param aMaxThread: thread pool size; 0 or > MAX_THREAD -> MAX_THREAD (with warning)
     // @except if any thread cannot be created/joinable
     explicit ThPoolBack(size_t aMaxThread = MAX_THREAD) noexcept(false);
     ~ThPoolBack() noexcept override { clean_(); }
@@ -46,7 +46,9 @@ public:
 
     using ThreadBack::newTaskOK;  // fn, back, args...
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
-    [[nodiscard]] size_t nFut() const noexcept override;
+    [[nodiscard]] size_t nFly() const noexcept;
+    [[nodiscard]] size_t nFut() const noexcept override { return nIn_; }
+    [[nodiscard]] size_t nMaxFly() const noexcept { return thPool_.size(); }
 
 protected:
     void newTask_(MT_SafeThEntryFN, UsrBackFN, UniLog& = UniLog::defaultUniLog_) noexcept override;
@@ -71,9 +73,9 @@ private:
     std::list<MT_ThTaskInfo_>  mt_taskQ_;
     std::list<MT_ThTaskInfo_>  mt_doneQ_;  // professional than counter(sync headache)
 
-    std::mutex  mt_mutex_;
+    mutable std::mutex  mt_mutex_;
     std::condition_variable  mt_qCv_;
-    size_t  nInFlight_ = 0;  // main thread only: accepted, backFN not yet run
+    size_t  nIn_ = 0;  // main thread only: accepted, backFN not yet run
     std::atomic<bool>  mt_stopAllTH_ = false;
 
     // -------------------------------------------------------------------------------------------
@@ -83,14 +85,14 @@ private:
 public:
     bool mt_stopping_forUt() const noexcept { return mt_stopAllTH_.load(); }
     // Main thread, outside hdlDoneFut. From a backFN only when that call holds no other
-    // snapshot task: those still count in nInFlight_ but are not in mt_doneQ_, so this never returns.
+    // snapshot task: those still count in nIn_ but are not in mt_doneQ_, so this never returns.
     void waitAllFut_forUt()
     {
         for (;;)
         {
             {
                 std::lock_guard lock(mt_mutex_);
-                if (mt_doneQ_.size() == nInFlight_)
+                if (mt_doneQ_.size() == nIn_)
                     return;
             }
             timedwait();

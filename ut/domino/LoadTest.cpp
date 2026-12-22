@@ -24,7 +24,7 @@
 // * an attr task starts only after its sig is done and its own input has arrived
 // * a few tasks spin on the worker, so completions are not one length
 // * one outer overload: an admitted file keeps running, a new file waits, then admission resumes
-//   . success must see that refusal and a non-empty queue
+//   . success must see that refusal. A free worker can take the next task before harvest, so the queue may stay empty
 // * failed is the success run plus one interference, chosen from the seed so repeated
 //   runs cover each kind. It sets [/dest/abortReq], which fails the dest and closes every
 //   unfinished file. The driver then stops feeding.
@@ -255,7 +255,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     LoadTest()
     {
         back_ = ObjAnywhere::getObj<LimitThreadBack<ThPoolBack>>();
-        done_->reserve(LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT);
+        done_->reserve(back_->nMaxFly());
     }
 
     // Shared with the process. Leave it idle for the next case.
@@ -303,7 +303,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     size_t nAbortSame_ = 0;  // repeats that left the event unchanged
     size_t nAbortLeft_ = 0;
     size_t abortGap_ = 0;
-    bool sawBuffered_ = false;
     bool sawOuterBlock_ = false;
     bool sawBufReject_ = false;  // a live strand was refused because its queue was full
     bool sawTaskFail_ = false;   // the preset entryFN failure came back
@@ -745,7 +744,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     {
         if (outer_ || sawOuterBlock_ || abortLatched_)
             return;
-        if (nLive_ < LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT)
+        if (nLive_ < back_->nMaxFly())
             return;
         back_->outerOverload(true);
         outer_ = true;
@@ -754,8 +753,8 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     void clearOuter_()
     {
         // A free execution slot, so the refusal is the outer flag and not a full cap.
-        if (!outer_ || nLive_ >= LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT
-            || back_->nFut() >= LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT)
+        if (!outer_ || nLive_ >= back_->nMaxFly()
+            || back_->nFut() >= back_->nMaxFly())
             return;
         if (!abortLatched_) {
             for (auto& file : file_) {
@@ -819,15 +818,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         }
     }
 
-    // nBuf() walks the queue and drops expired tasks. Sample once.
-    void noteBuf_()
-    {
-        if (sawBuffered_)
-            return;
-        if (back_->nBuf() > 0)
-            sawBuffered_ = true;
-    }
-
     void shareReq_()
     {
         if (nSharedPost_ != 0)
@@ -861,8 +851,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
         if (hit_ == Hit_::Buf) {
             ASSERT_NE(0u, bufLimit_) << "failed/buf chooses its queue depth before run_";
             sharedBack_ = back_;
-            back_ = make_ptr<LimitThreadBack<ThPoolBack>>(
-                LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT, bufLimit_);
+            back_ = make_ptr<LimitThreadBack<ThPoolBack>>(sharedBack_->nMaxFly(), bufLimit_);
             ASSERT_TRUE(back_);
         }
 
@@ -944,7 +933,6 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
                 return;
 
             drainAll_();
-            noteBuf_();
             if (back_->hdlDoneFut() == 0 && back_->nFut())
                 timedwait();
             drainAll_();  // completions land in done_ and are not applied yet
@@ -959,7 +947,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     {
         EXPECT_EQ(nFileAll, nClosed_);
         EXPECT_EQ(0u, nLive_);
-        EXPECT_EQ(LimitThreadBack<ThPoolBack>::MAX_IN_FLIGHT, nLiveMax_);
+        EXPECT_EQ(back_->nMaxFly(), nLiveMax_);
         EXPECT_EQ(0u, back_->nFut());
         EXPECT_EQ(0u, back_->nBuf());
         EXPECT_FALSE(back_->isOverload());
@@ -970,10 +958,9 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             EXPECT_GT(nKind_[kind], 0u) << "kind=" << kind;
     }
 
-    // Outer refusal and a non-empty queue. success must see both.
+    // success must see the outer refusal. The queue is optional: a free worker drains it before harvest.
     void checkPressure_()
     {
-        EXPECT_TRUE(sawBuffered_);
         EXPECT_TRUE(sawOuterBlock_);
     }
 
@@ -1343,7 +1330,6 @@ void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
     std::weak_ptr<DoneQueue> slot = ut_->done_;
     const auto id = id_;
     const bool live = !strand_.invalid();
-    const size_t queued = ut_->back_->nBuf();
     const bool took = strand_.newTaskOK(loadStrandTask_, viaMsgSelf(
             [slot, id, aStep, aAttr](SafePtr<void> aRet) {
                 if (auto queue = slot.lock())
@@ -1352,9 +1338,9 @@ void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
         ok, spin);
     if (!took) {
         ++ut_->nTaskRejected_;
-        // A live strand refused while the queue is already at its cap: that is buffer full.
+        // Capacity full ends the live strand. Unharvested overflow can fill that budget while nBuf() is still low.
         if (ut_->hit_ == LoadTest<aDom>::Hit_::Buf && live && phase_ != Phase_::Closed && !ut_->abortLatched_
-            && queued >= ut_->bufLimit_) {
+            && strand_.invalid()) {
             ut_->sawBufReject_ = true;
             ut_->requestAbort_();
         } else if (!ut_->abortLatched_ && phase_ != Phase_::Closed)

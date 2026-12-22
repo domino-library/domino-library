@@ -15,10 +15,10 @@ namespace rlib
 ThPoolBack::ThPoolBack(size_t aMaxThread)
 {
     try {
-        // validate
-        if (aMaxThread == 0)
+        // validate: 0 or above default -> default (avoid overflow)
+        if (aMaxThread == 0 || aMaxThread > MAX_THREAD)
         {
-            WRN("!!! aMaxThread=0 is meaningless, force to " << MAX_THREAD);
+            WRN("!!! aMaxThread=" << aMaxThread << " invalid, force to " << MAX_THREAD);
             aMaxThread = MAX_THREAD;
         }
 
@@ -47,11 +47,11 @@ void ThPoolBack::clean_() noexcept
         if (th.joinable())
             th.join();  // safer: avoid terminate when destruct th
     // Joined: each worker has already spliced its node into mt_doneQ_. Do not run backFN (it may newTaskOK()).
-    if (nInFlight_ != 0)
-        WRN("(ThPoolBack) discard nFut=" << nInFlight_);
+    if (nIn_ != 0)
+        WRN("(ThPoolBack) discard nFut=" << nIn_);
     mt_taskQ_.clear();
     mt_doneQ_.clear();
-    nInFlight_ = 0;
+    nIn_ = 0;
 }
 
 // ***********************************************************************************************
@@ -69,7 +69,7 @@ size_t ThPoolBack::hdlDoneFut(UniLog& oneLog) noexcept
     while (! done.empty())
     {
         auto& task = done.front();
-        --nInFlight_;  // before backFN, so LimitThreadBack sees the freed slot
+        --nIn_;  // before backFN, so LimitThreadBack sees the freed slot
         try { task.backFN_(SafePtr<void>(std::move(task.mt_ret_))); }  // crossed
         catch (...) { ERR("(ThPoolBack) backFN() except=" << mt_exceptInfo()); }
         done.pop_front();  // ~backFN on this (main) thread
@@ -128,7 +128,7 @@ void ThPoolBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLo
         {
             lock_guard lock(mt_mutex_);
             mt_taskQ_.splice(mt_taskQ_.end(), one);
-            ++nInFlight_;
+            ++nIn_;
         }
         mt_qCv_.notify_one();  // notify thread pool to run a new task
     } catch(...) {  // GCOVR_EXCL_START ut can't cover: emplace or lock throws
@@ -140,9 +140,10 @@ void ThPoolBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLo
 }
 
 // ***********************************************************************************************
-size_t ThPoolBack::nFut() const noexcept
+size_t ThPoolBack::nFly() const noexcept
 {
-    return nInFlight_;
+    std::lock_guard lock(mt_mutex_);
+    return nIn_ - mt_doneQ_.size();  // total - done != (mt_taskQ_.size() = queued)
 }
 
 }  // namespace
