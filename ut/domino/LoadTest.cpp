@@ -6,7 +6,7 @@
 // ***********************************************************************************************
 // Why/value:
 // * one business under load: one dest, many subDest, many files, many attrs
-// * each file owns a Strand on the process-wide LimitThreadBack
+// * each file owns a Strand on the process-wide LimitThreadBack of that backend
 //   . entryFN returns at once; backFN completes it
 //   . viaMsgSelf runs the completion later, so it cannot reenter the limiter
 // * a file is Ready, Check, Full, or Verify. sigA or sigB runs first
@@ -32,20 +32,26 @@
 //   . abort: a seed-chosen task count aborts, then repeating the event changes nothing
 //   . task: that task's entryFN returns failure, and the result aborts
 // * MinPriDom always drops its dom; the other two keep it about half the time
+// * one soak iteration runs one of the Dom × backend × success/failed cases, chosen by seed % nCase
+//   . soak steps the seed by 1, so consecutive repeats cover the table
+//   . ordinary UT and CI run the whole table
+//   . adding a Dom or backend grows the table; soak still executes one case per iteration
 //
 // LimitThreadBackTest keeps the contracts this business cannot pin down:
 // FIFO across strands, a full buffer, a refusal that leaves the caller's argument,
-// move / exception / limiter lifetime, and the same contract on AsyncBack.
+// move / exception / limiter lifetime. LoadTest runs both ThPoolBack and AsyncBack.
 // ***********************************************************************************************
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "LimitThreadBack.hpp"
@@ -165,7 +171,7 @@ SafePtrOver<void> loadStrandTask_(int aOk, uint32_t aSpin)
 }
 
 // ***********************************************************************************************
-template<class aDom> struct LoadTest : UtInitObjAnywhere
+template<class aDom, class aBack> struct LoadTest
 {
     static constexpr std::chrono::seconds kCleanupWait{15};
     static constexpr std::chrono::seconds kStallTimeout{15};
@@ -254,13 +260,22 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
 
     LoadTest()
     {
-        back_ = ObjAnywhere::getObj<LimitThreadBack<ThPoolBack>>();
+        auto ms = getMsgSelf();
+        pongMsgSelf_ = [ms] { ms->handleAllMsg(); };
+        back_ = ObjAnywhere::getObj<LimitThreadBack<aBack>>();
         done_->reserve(back_->nMaxFly());
     }
+    ~LoadTest()
+    {
+        if (isSoak() && Test::HasFailure()) soakReplayAndAbort();  // graph still intact
+        cleanup_();
+    }
+
+    MsgCB pongMsgSelf_;
 
     // Shared with the process. Leave it idle for the next case.
-    SPtr<LimitThreadBack<ThPoolBack>> back_;
-    SPtr<LimitThreadBack<ThPoolBack>> sharedBack_;  // process limiter, while failed/buf uses its own
+    SPtr<LimitThreadBack<aBack>> back_;
+    SPtr<LimitThreadBack<aBack>> sharedBack_;  // process limiter, while failed/buf uses its own
     std::vector<Plan_> plan_;  // before file_: SFile holds a pointer into this
     std::vector<std::unique_ptr<SFile>> file_;
     std::vector<std::string> attrReady_;
@@ -333,9 +348,11 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
 
     void chooseHit_(uint32_t aSeed)
     {
-        hit_ = static_cast<Hit_>(1u + aSeed % 3u);
+        // Own rng: the case pick is seed % nCase, so seed%3 would pin each failed combo to one hit.
+        std::mt19937 rng(aSeed);
+        hit_ = static_cast<Hit_>(1u + rng() % 3u);
         if (hit_ == Hit_::Buf)
-            bufLimit_ = 1 + static_cast<size_t>(aSeed % 100u);
+            bufLimit_ = 1 + static_cast<size_t>(rng() % 100u);
     }
     [[nodiscard]] const char* runName() const
     {
@@ -615,7 +632,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             this->pongMsgSelf_();
     }
 
-    void cleanup_() override
+    void cleanup_()
     {
         if (back_)
             back_->outerOverload(false);
@@ -723,7 +740,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     {
         for (const auto& done : *done_) {
             note_(done);
-            if (HasFailure())
+            if (Test::HasFailure())
                 return;
         }
         done_->clear();
@@ -838,26 +855,26 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     {
         SCOPED_TRACE(std::string("run=") + runName());
         ASSERT_TRUE(back_) << "REQ: LimitThreadBack is in ObjAnywhere";
-        if (HasFailure())
+        if (Test::HasFailure())
             return;
         back_->outerOverload(false);
         ASSERT_EQ(0u, back_->nFut());
         ASSERT_EQ(0u, back_->nBuf());
         ASSERT_FALSE(back_->isOverload());
-        if (HasFailure())
+        if (Test::HasFailure())
             return;
 
         rng_.seed(static_cast<uint32_t>(UnitTest::GetInstance()->random_seed()));
         if (hit_ == Hit_::Buf) {
             ASSERT_NE(0u, bufLimit_) << "failed/buf chooses its queue depth before run_";
             sharedBack_ = back_;
-            back_ = make_ptr<LimitThreadBack<ThPoolBack>>(sharedBack_->nMaxFly(), bufLimit_);
+            back_ = make_ptr<LimitThreadBack<aBack>>(sharedBack_->nMaxFly(), bufLimit_);
             ASSERT_TRUE(back_);
         }
 
         dom_ = getDom();
         ASSERT_TRUE(dom_) << "REQ: dom is available";
-        if (HasFailure())
+        if (Test::HasFailure())
             return;
         barHdlr_ = [this] {
             ++nBar_;
@@ -865,33 +882,33 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
                 dom_->setState({{enBarChanged, true}});
         };
         buildPlan_();
-        if (HasFailure())
+        if (Test::HasFailure())
             return;
         SCOPED_TRACE("abortAfter=" + std::to_string(abortAfter_));
         initDestS();
-        if (HasFailure())
+        if (Test::HasFailure())
             return;
         file_.reserve(nFileAll);
         for (size_t sub = 0, id = 0; sub < nSub; ++sub) {
             initSubS(sub);
-            if (HasFailure())
+            if (Test::HasFailure())
                 return;
             for (size_t file = 0; file < nFile(sub); ++file, ++id) {
                 file_.push_back(std::make_unique<SFile>(*this, id, sub, file, plan_[id]));
                 ASSERT_TRUE(file_.back()->build()) << "build file " << id;
-                if (HasFailure())
+                if (Test::HasFailure())
                     return;
             }
         }
         initTrueEV();
-        if (HasFailure())
+        if (Test::HasFailure())
             return;
         prime_();
-        if (HasFailure())
+        if (Test::HasFailure())
             return;
         shareReq_();
         shareReq_();  // already started: must not post again
-        if (HasFailure())
+        if (Test::HasFailure())
             return;
 
         // Each completion pings the semaphore. timedwait() drains only 100, so a count of
@@ -924,12 +941,12 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
             }
 
             clearOuter_();
-            if (HasFailure())
+            if (Test::HasFailure())
                 return;
             admit_();
             armOuter_();
             feed_();
-            if (HasFailure())
+            if (Test::HasFailure())
                 return;
 
             drainAll_();
@@ -937,7 +954,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
                 timedwait();
             drainAll_();  // completions land in done_ and are not applied yet
             takeDone_();
-            if (HasFailure())
+            if (Test::HasFailure())
                 return;
             repeatAbort_();
         }
@@ -967,6 +984,8 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     [[nodiscard]] std::string seedTrace() const
     {
         std::string trace = "seed=" + std::to_string(UnitTest::GetInstance()->random_seed())
+            + " " + runName()
+            + (std::is_same_v<aBack, AsyncBack> ? " AsyncBack" : " ThPoolBack")
             + (keepDom() ? " keepDom" : " dropDom");
         if (hit_ == Hit_::Buf)
             trace += " hit=buf buf=" + std::to_string(bufLimit_);
@@ -981,7 +1000,7 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     [[nodiscard]] bool began_()
     {
         run_();
-        if (HasFailure())
+        if (Test::HasFailure())
             return false;
         checkEnd();
         return true;
@@ -1043,12 +1062,10 @@ template<class aDom> struct LoadTest : UtInitObjAnywhere
     }
 
 };
-using LoadDom = Types<MinPriDom, MaxNofreeDom, MaxDom>;
-TYPED_TEST_SUITE(LoadTest, LoadDom);
 
 // ***********************************************************************************************
-template<class aDom>
-LoadTest<aDom>::SFile::SFile(LoadTest& aUt, size_t aId, size_t aSub, size_t aFile, const Plan_& aPlan)
+template<class aDom, class aBack>
+LoadTest<aDom, aBack>::SFile::SFile(LoadTest& aUt, size_t aId, size_t aSub, size_t aFile, const Plan_& aPlan)
     : ut_(&aUt)
     , plan_(&aPlan)
     , id_(aId)
@@ -1056,8 +1073,8 @@ LoadTest<aDom>::SFile::SFile(LoadTest& aUt, size_t aId, size_t aSub, size_t aFil
     , file_(aFile)
 {}
 
-template<class aDom>
-bool LoadTest<aDom>::SFile::build()
+template<class aDom, class aBack>
+bool LoadTest<aDom, aBack>::SFile::build()
 {
     if (!ut_->dom_ || !ut_->barHdlr_)
         return false;
@@ -1112,8 +1129,8 @@ bool LoadTest<aDom>::SFile::build()
     return true;
 }
 
-template<class aDom>
-typename LoadTest<aDom>::SFile::Admit_ LoadTest<aDom>::SFile::start()
+template<class aDom, class aBack>
+typename LoadTest<aDom, aBack>::SFile::Admit_ LoadTest<aDom, aBack>::SFile::start()
 {
     if (!ut_->back_ || phase_ == Phase_::Closed)
         return Admit_::Skip;
@@ -1125,8 +1142,8 @@ typename LoadTest<aDom>::SFile::Admit_ LoadTest<aDom>::SFile::start()
     return Admit_::Skip;
 }
 
-template<class aDom>
-typename LoadTest<aDom>::SFile::Admit_ LoadTest<aDom>::SFile::openPhase_()
+template<class aDom, class aBack>
+typename LoadTest<aDom, aBack>::SFile::Admit_ LoadTest<aDom, aBack>::SFile::openPhase_()
 {
     strand_ = ut_->back_->tryStartStrand();
     if (strand_.invalid())
@@ -1155,8 +1172,8 @@ typename LoadTest<aDom>::SFile::Admit_ LoadTest<aDom>::SFile::openPhase_()
     return Admit_::Started;
 }
 
-template<class aDom>
-void LoadTest<aDom>::SFile::releaseStrand_()
+template<class aDom, class aBack>
+void LoadTest<aDom, aBack>::SFile::releaseStrand_()
 {
     if (phase_ != Phase_::Sig)
         return;
@@ -1166,8 +1183,8 @@ void LoadTest<aDom>::SFile::releaseStrand_()
     phase_ = Phase_::Waiting;
 }
 
-template<class aDom>
-bool LoadTest<aDom>::SFile::apply(Step_ aStep, size_t aAttr)
+template<class aDom, class aBack>
+bool LoadTest<aDom, aBack>::SFile::apply(Step_ aStep, size_t aAttr)
 {
     switch (aStep) {
     case Step_::Sig:
@@ -1191,8 +1208,8 @@ bool LoadTest<aDom>::SFile::apply(Step_ aStep, size_t aAttr)
     return false;
 }
 
-template<class aDom>
-bool LoadTest<aDom>::SFile::grow_()
+template<class aDom, class aBack>
+bool LoadTest<aDom, aBack>::SFile::grow_()
 {
     bool ok = false;
     switch (plan_->kind_) {
@@ -1214,8 +1231,8 @@ bool LoadTest<aDom>::SFile::grow_()
     return true;
 }
 
-template<class aDom>
-bool LoadTest<aDom>::SFile::putQuo_()
+template<class aDom, class aBack>
+bool LoadTest<aDom, aBack>::SFile::putQuo_()
 {
     Domino::SimuEvents quo;
     for (size_t i = 0; i < nFileQuo; ++i)
@@ -1224,8 +1241,8 @@ bool LoadTest<aDom>::SFile::putQuo_()
     return ut_->dom_->setState(quo) == quo.size();
 }
 
-template<class aDom>
-bool LoadTest<aDom>::SFile::linkAttrs_(bool aJoinCloses)
+template<class aDom, class aBack>
+bool LoadTest<aDom, aBack>::SFile::linkAttrs_(bool aJoinCloses)
 {
     const auto sigDone = enFile("sigDone", sub_, file_);
     Domino::SimuEvents joined;
@@ -1263,8 +1280,8 @@ bool LoadTest<aDom>::SFile::linkAttrs_(bool aJoinCloses)
     return ut_->okHdlr(join, [this]{ finish_(); });
 }
 
-template<class aDom>
-bool LoadTest<aDom>::SFile::linkVerify_()
+template<class aDom, class aBack>
+bool LoadTest<aDom, aBack>::SFile::linkVerify_()
 {
     const auto verify = enFile("verify", sub_, file_);
     if (!ut_->okPrev(verify, {{enFile(FileJoin, sub_, file_), true}}))
@@ -1274,8 +1291,8 @@ bool LoadTest<aDom>::SFile::linkVerify_()
     return ut_->okBar(enFile("verifyDone", sub_, file_));
 }
 
-template<class aDom>
-bool LoadTest<aDom>::SFile::linkDistr_(const char* aPrevLeaf)
+template<class aDom, class aBack>
+bool LoadTest<aDom, aBack>::SFile::linkDistr_(const char* aPrevLeaf)
 {
     const auto distr = enFile(FileDistr, sub_, file_);
     if (!ut_->okPrev(distr, {{enFile(aPrevLeaf, sub_, file_), true}}))
@@ -1285,8 +1302,8 @@ bool LoadTest<aDom>::SFile::linkDistr_(const char* aPrevLeaf)
     return ut_->okBar(enFile("distrDone", sub_, file_));
 }
 
-template<class aDom>
-void LoadTest<aDom>::SFile::finish_()
+template<class aDom, class aBack>
+void LoadTest<aDom, aBack>::SFile::finish_()
 {
     if (phase_ == Phase_::Closed)
         return;
@@ -1296,8 +1313,8 @@ void LoadTest<aDom>::SFile::finish_()
     EXPECT_EQ(1u, ut_->dom_->setState({{done, true}}));
 }
 
-template<class aDom>
-void LoadTest<aDom>::SFile::close()
+template<class aDom, class aBack>
+void LoadTest<aDom, aBack>::SFile::close()
 {
     if (closed())
         return;
@@ -1314,8 +1331,8 @@ void LoadTest<aDom>::SFile::close()
     }
 }
 
-template<class aDom>
-void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
+template<class aDom, class aBack>
+void LoadTest<aDom, aBack>::SFile::post_(Step_ aStep, size_t aAttr)
 {
     if (aStep == Step_::Attr) {
         EXPECT_TRUE(ut_->dom_->state(enFile("sigDone", sub_, file_)));
@@ -1339,7 +1356,7 @@ void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
     if (!took) {
         ++ut_->nTaskRejected_;
         // Capacity full ends the live strand. Unharvested overflow can fill that budget while nBuf() is still low.
-        if (ut_->hit_ == LoadTest<aDom>::Hit_::Buf && live && phase_ != Phase_::Closed && !ut_->abortLatched_
+        if (ut_->hit_ == LoadTest<aDom, aBack>::Hit_::Buf && live && phase_ != Phase_::Closed && !ut_->abortLatched_
             && strand_.invalid()) {
             ut_->sawBufReject_ = true;
             ut_->requestAbort_();
@@ -1359,51 +1376,75 @@ void LoadTest<aDom>::SFile::post_(Step_ aStep, size_t aAttr)
 }
 
 // ***********************************************************************************************
-TYPED_TEST(LoadTest, success)
+template<class aDom, class aBack>
+void runLoad_(bool aFailed)
 {
-    SCOPED_TRACE(this->seedTrace());
-    if (!this->began_())
+    LoadTest<aDom, aBack> ut;
+
+    if (aFailed)
+        ut.chooseHit_(static_cast<uint32_t>(UnitTest::GetInstance()->random_seed()));
+    SCOPED_TRACE(ut.seedTrace());
+    if (!ut.began_())
         return;
 
-    EXPECT_EQ(this->nTaskPlan_, this->nPost_);
-    EXPECT_EQ(this->nTaskPlan_, this->nTaskApplied_);
-    EXPECT_EQ(0u, this->nTaskRejected_);
-    EXPECT_EQ(0u, this->nLate_);
-    EXPECT_EQ(nFileAll, this->nGrown_);
-    EXPECT_EQ(nFileAll, this->nReleased_);
-    EXPECT_EQ(this->nPhase2Plan_, this->nPhase2_);
-    EXPECT_EQ(nFileAll + this->nPhase2Plan_, this->nAdmitted_);
-    EXPECT_GT(this->nSigA_, 0u);
-    EXPECT_GT(this->nSigB_, 0u);
-    EXPECT_GT(this->nInputFirst_, 0u);
-    EXPECT_GT(this->nDepFirst_, 0u);
-    EXPECT_EQ(this->attrReady_.size(), this->nInputFirst_ + this->nDepFirst_);
-    EXPECT_EQ(this->nMsgPong_, this->nPong_);
-    EXPECT_EQ(this->sched_.size(), this->schedAt_);
-    EXPECT_EQ(nFileAll, this->nSigA_ + this->nSigB_);
-    EXPECT_EQ(1u, this->nSharedPost_);
-    EXPECT_EQ(this->nWorkSub_, this->nSharedGot_);
-    this->checkQuo_();
-    this->checkPressure_();
-    this->checkIdle_();
+    if (aFailed) {
+        ut.checkHit_();
+        EXPECT_LT(ut.nTaskApplied_, ut.nTaskPlan_);
+        EXPECT_EQ(1u, ut.nSharedPost_);
+        ut.checkIdle_();
+        return;
+    }
+
+    EXPECT_EQ(ut.nTaskPlan_, ut.nPost_);
+    EXPECT_EQ(ut.nTaskPlan_, ut.nTaskApplied_);
+    EXPECT_EQ(0u, ut.nTaskRejected_);
+    EXPECT_EQ(0u, ut.nLate_);
+    EXPECT_EQ(nFileAll, ut.nGrown_);
+    EXPECT_EQ(nFileAll, ut.nReleased_);
+    EXPECT_EQ(ut.nPhase2Plan_, ut.nPhase2_);
+    EXPECT_EQ(nFileAll + ut.nPhase2Plan_, ut.nAdmitted_);
+    EXPECT_GT(ut.nSigA_, 0u);
+    EXPECT_GT(ut.nSigB_, 0u);
+    EXPECT_GT(ut.nInputFirst_, 0u);
+    EXPECT_GT(ut.nDepFirst_, 0u);
+    EXPECT_EQ(ut.attrReady_.size(), ut.nInputFirst_ + ut.nDepFirst_);
+    EXPECT_EQ(ut.nMsgPong_, ut.nPong_);
+    EXPECT_EQ(ut.sched_.size(), ut.schedAt_);
+    EXPECT_EQ(nFileAll, ut.nSigA_ + ut.nSigB_);
+    EXPECT_EQ(1u, ut.nSharedPost_);
+    EXPECT_EQ(ut.nWorkSub_, ut.nSharedGot_);
+    ut.checkQuo_();
+    ut.checkPressure_();
+    ut.checkIdle_();
 }
 
+using LoadRun_ = void (*)(bool);
+constexpr LoadRun_ kLoadRun[] = {
+    &runLoad_<MinPriDom, ThPoolBack>,
+    &runLoad_<MinPriDom, AsyncBack>,
+    &runLoad_<MaxNofreeDom, ThPoolBack>,
+    &runLoad_<MaxNofreeDom, AsyncBack>,
+    &runLoad_<MaxDom, ThPoolBack>,
+    &runLoad_<MaxDom, AsyncBack>,
+};
+
 // ***********************************************************************************************
-// Success, plus one interference chosen from the seed: a full buffer, an abort at a
-// task count (then 1..4 repeats), or one task whose entryFN returns failure.
+// Soak: one case per iteration. Ordinary UT/CI: the whole table.
+// Dom×backend combos, each as success or as failed.
+// Failed is the success run plus one interference chosen from the seed.
 // Each sets [/dest/abortReq]. Stopping is unfinished work. Cleanup is every file
 // closed and the limiter idle.
-TYPED_TEST(LoadTest, failed)
+struct LoadTestRun : UtInitObjAnywhere {};
+TEST_F(LoadTestRun, run)
 {
-    this->chooseHit_(UnitTest::GetInstance()->random_seed());
-    SCOPED_TRACE(this->seedTrace());
-    if (!this->began_())
-        return;
-
-    this->checkHit_();
-    EXPECT_LT(this->nTaskApplied_, this->nTaskPlan_);
-    EXPECT_EQ(1u, this->nSharedPost_);
-    this->checkIdle_();
+    constexpr size_t nCase = std::size(kLoadRun) * 2u;
+    const auto seed = static_cast<uint32_t>(UnitTest::GetInstance()->random_seed());
+    const size_t first = isSoak() ? seed % nCase : 0;
+    const size_t last  = isSoak() ? first + 1 : nCase;
+    for (size_t pick = first; pick < last && !HasFailure(); ++pick) {
+        SCOPED_TRACE("pick=" + std::to_string(pick));
+        kLoadRun[pick % std::size(kLoadRun)](pick >= std::size(kLoadRun));
+    }
 }
 
 }  // namespace

@@ -84,8 +84,8 @@ SafePtrOver<void> unexpectedEntryWithArg(SafePtrOver<int>)
 }
 
 // Hold a slot so later submits stay in buf_ until the test looks at it.
-std::atomic<bool> g_blockA{false};
-std::atomic<bool> g_blockB{false};
+std::atomic<bool> g_blockEntryFlag_1{false};
+std::atomic<bool> g_blockEntryFlag_2{false};
 std::atomic<bool> g_marked{false};
 std::mutex g_startMu;
 std::vector<int> g_started;
@@ -109,23 +109,23 @@ void waitFlyIdle(aLimiter& aLimiterObj)
     }
 }
 
-struct ReleaseBlocks {
-    ~ReleaseBlocks()
+struct ReleaseBlockEntries {
+    ~ReleaseBlockEntries()
     {
-        g_blockA.store(false, std::memory_order_release);
-        g_blockB.store(false, std::memory_order_release);
+        g_blockEntryFlag_1 = false;
+        g_blockEntryFlag_2 = false;
     }
 };
 
-SafePtrOver<void> blockA()
+SafePtrOver<void> blockEntry_1()
 {
-    while (g_blockA.load(std::memory_order_acquire))
+    while (g_blockEntryFlag_1)
         std::this_thread::yield();
     return make_over<bool>(true);
 }
-SafePtrOver<void> blockB()
+SafePtrOver<void> blockEntry_2()
 {
-    while (g_blockB.load(std::memory_order_acquire))
+    while (g_blockEntryFlag_2)
         std::this_thread::yield();
     return make_over<bool>(true);
 }
@@ -227,21 +227,21 @@ TYPED_TEST(LimitThreadBackTest, GOLD_completionKeepsTheStrand)
 TYPED_TEST(LimitThreadBackTest, GOLD_busyWorkersFinishAcceptedStrand)
 {
     LimitThreadBack<TypeParam> limiter(2, 4);
-    ReleaseBlocks release;
-    g_blockA.store(true);
-    g_blockB.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
+    g_blockEntryFlag_2 = true;
     auto strand = limiter.tryStartStrand();
     ASSERT_FALSE(strand.invalid());
-    ASSERT_TRUE(strand.newTaskOK(blockA, noteBack(this->doneTasks_, 11)));
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 11)));
     EXPECT_FALSE(limiter.isOverload()) << "REQ: one execution slot is not full";
-    ASSERT_TRUE(strand.newTaskOK(blockB, noteBack(this->doneTasks_, 12)));  // both execution slots
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 12)));  // both execution slots
     EXPECT_TRUE(limiter.isOverload()) << "REQ: a full execution cap rejects a new service";
     EXPECT_TRUE(limiter.tryStartStrand().invalid());
 
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13))) << "REQ: an accepted strand can still queue";
     EXPECT_EQ(1u, limiter.nBuf());
-    g_blockA.store(false);
-    g_blockB.store(false);
+    g_blockEntryFlag_1 = false;
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);  // the buffer drains; the user stays
     EXPECT_FALSE(strand.invalid());
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
@@ -297,16 +297,16 @@ TYPED_TEST(LimitThreadBackTest, GOLD_outerOverloadFinishesAcceptedStrand)
 TYPED_TEST(LimitThreadBackTest, GOLD_acceptedStrandsShareQueueFIFO)
 {
     LimitThreadBack<TypeParam> limiter(2, 8);
-    ReleaseBlocks release;
-    g_blockA.store(true);
-    g_blockB.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
+    g_blockEntryFlag_2 = true;
     auto first = limiter.tryStartStrand();
     auto second = limiter.tryStartStrand();
     ASSERT_FALSE(first.invalid());
     ASSERT_FALSE(second.invalid());
     auto ignore = [](SafePtr<void>) {};
-    ASSERT_TRUE(first.newTaskOK(blockA, ignore));
-    ASSERT_TRUE(second.newTaskOK(blockB, ignore));
+    ASSERT_TRUE(first.newTaskOK(blockEntry_1, ignore));
+    ASSERT_TRUE(second.newTaskOK(blockEntry_2, ignore));
     EXPECT_EQ(2u, limiter.nFut());
 
     {
@@ -319,8 +319,8 @@ TYPED_TEST(LimitThreadBackTest, GOLD_acceptedStrandsShareQueueFIFO)
     ASSERT_TRUE(second.newTaskOK(noteStart, ignore, 22));
     EXPECT_EQ(4u, limiter.nBuf()) << "REQ: a full cap queues the accepted strands";
 
-    // blockB keeps one worker. Harvest frees the other, then that worker runs the queue in order.
-    g_blockA.store(false);
+    // blockEntry_2 keeps one worker. Harvest frees the other, then that worker runs the queue in order.
+    g_blockEntryFlag_1 = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     for (;;) {
         {
@@ -342,7 +342,7 @@ TYPED_TEST(LimitThreadBackTest, GOLD_acceptedStrandsShareQueueFIFO)
         started = g_started;
     }
     EXPECT_EQ(std::vector<int>({11, 21, 12, 22}), started) << "REQ: queued tasks start FIFO";
-    g_blockB.store(false);
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
 }
 
@@ -350,17 +350,17 @@ TYPED_TEST(LimitThreadBackTest, GOLD_acceptedStrandsShareQueueFIFO)
 TYPED_TEST(LimitThreadBackTest, GOLD_submitStartsQueueBeforeHarvest)
 {
     LimitThreadBack<TypeParam> limiter(1, 8);
-    ReleaseBlocks release;
-    g_blockA.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
     g_marked.store(false);
     auto strand = limiter.tryStartStrand();
     ASSERT_FALSE(strand.invalid());
-    ASSERT_TRUE(strand.newTaskOK(blockA, [](SafePtr<void>) {}));
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, [](SafePtr<void>) {}));
     ASSERT_TRUE(strand.newTaskOK(markEntry, [](SafePtr<void>) {}));
     EXPECT_EQ(1u, limiter.nBuf());
 
-    g_blockA.store(false);
-    waitFlyIdle(limiter);  // blockA finished, result not harvested
+    g_blockEntryFlag_1 = false;
+    waitFlyIdle(limiter);  // blockEntry_1 finished, result not harvested
     ASSERT_TRUE(strand.newTaskOK(quickEntry, [](SafePtr<void>) {}))
         << "REQ: a finished worker starts the queued task on submit";
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -433,20 +433,20 @@ TYPED_TEST(LimitThreadBackTest, GOLD_outerClearsWhileWorkersBusy)
 TYPED_TEST(LimitThreadBackTest, GOLD_mixedOverload_waitsForAllToClear)
 {
     LimitThreadBack<TypeParam> limiter(2, 4);
-    ReleaseBlocks release;
-    g_blockA.store(true);
-    g_blockB.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
+    g_blockEntryFlag_2 = true;
     auto strand = limiter.tryStartStrand();
     ASSERT_FALSE(strand.invalid());
-    ASSERT_TRUE(strand.newTaskOK(blockA, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(strand.newTaskOK(blockB, noteBack(this->doneTasks_, 2)));
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
     limiter.outerOverload(true);
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)));
     EXPECT_EQ(1u, limiter.nBuf());
     EXPECT_TRUE(limiter.isOverload()) << "REQ: mixed overload";
 
-    g_blockA.store(false);
-    g_blockB.store(false);
+    g_blockEntryFlag_1 = false;
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
     EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_);
@@ -472,15 +472,15 @@ TYPED_TEST(LimitThreadBackTest, GOLD_cancelStrandDropsOwnQueue)
     g_unexpectedEntries.store(0);
     std::atomic<int> alive{0};
     LimitThreadBack<TypeParam> limiter(2, 3);
-    ReleaseBlocks release;
-    g_blockA.store(true);
-    g_blockB.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
+    g_blockEntryFlag_2 = true;
     auto stay = limiter.tryStartStrand();
     auto leave = limiter.tryStartStrand();
     ASSERT_FALSE(stay.invalid());
     ASSERT_FALSE(leave.invalid());
-    ASSERT_TRUE(stay.newTaskOK(blockA, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(leave.newTaskOK(blockB, noteBack(this->doneTasks_, 2)));
+    ASSERT_TRUE(stay.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(leave.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
     auto held = make_over<LifeCounter>(alive);
     ASSERT_TRUE(held);
     ASSERT_TRUE(leave.newTaskOK([](SafePtrOver<LifeCounter> p) {
@@ -501,8 +501,8 @@ TYPED_TEST(LimitThreadBackTest, GOLD_cancelStrandDropsOwnQueue)
         << "REQ: abort frees that buffer so the other service can queue";
     EXPECT_EQ(2u, limiter.nBuf()) << "REQ: the other service's queued task stays";
     EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: a new service waits until an execution slot is free";
-    g_blockA.store(false);
-    g_blockB.store(false);
+    g_blockEntryFlag_1 = false;
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
     EXPECT_EQ(std::vector<int>({1, 2, 11, 12}), this->doneTasks_) << "REQ: only the ended service's queued tasks do not run";
@@ -516,22 +516,22 @@ TYPED_TEST(LimitThreadBackTest, GOLD_cancelOneStrandOthersContinue)
 {
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(2, 8);
-    ReleaseBlocks release;
-    g_blockA.store(true);
-    g_blockB.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
+    g_blockEntryFlag_2 = true;
     auto stay = limiter.tryStartStrand();
     auto leave = limiter.tryStartStrand();
     ASSERT_FALSE(stay.invalid());
     ASSERT_FALSE(leave.invalid());
-    ASSERT_TRUE(stay.newTaskOK(blockA, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(leave.newTaskOK(blockB, noteBack(this->doneTasks_, 2)));
+    ASSERT_TRUE(stay.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(leave.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
     ASSERT_TRUE(leave.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 21)));
     ASSERT_TRUE(stay.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
     EXPECT_EQ(2u, limiter.nBuf());
 
     leave = {};
-    g_blockA.store(false);
-    g_blockB.store(false);
+    g_blockEntryFlag_1 = false;
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
     EXPECT_EQ(std::vector<int>({1, 2, 11}), this->doneTasks_) << "REQ: a hole from the ended service does not block the other";
@@ -545,11 +545,11 @@ TYPED_TEST(LimitThreadBackTest, GOLD_oneStrandProducesTooManyTasks)
 {
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(1, 2);
-    ReleaseBlocks release;
-    g_blockA.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
     auto failed = limiter.tryStartStrand();
     ASSERT_FALSE(failed.invalid());
-    ASSERT_TRUE(failed.newTaskOK(blockA, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(failed.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
     ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 11)));
     ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 12)));
     EXPECT_EQ(2u, limiter.nBuf());
@@ -560,7 +560,7 @@ TYPED_TEST(LimitThreadBackTest, GOLD_oneStrandProducesTooManyTasks)
     EXPECT_EQ(0u, limiter.nBuf()) << "REQ: failing the strand drops its queued tasks";
     EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
     EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: the running task still fills the only execution slot";
-    g_blockA.store(false);
+    g_blockEntryFlag_1 = false;
     mainJoinAll(limiter);
     EXPECT_EQ(0, g_unexpectedEntries.load()) << "REQ: a refusal does not run entryFN";
     EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
@@ -573,18 +573,18 @@ TYPED_TEST(LimitThreadBackTest, GOLD_overflowFailsOnlySubmittingStrand)
 {
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(2, 4);
-    ReleaseBlocks release;
-    g_blockA.store(true);
-    g_blockB.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
+    g_blockEntryFlag_2 = true;
     auto failed = limiter.tryStartStrand();
     auto healthy = limiter.tryStartStrand();
     ASSERT_FALSE(failed.invalid());
     ASSERT_FALSE(healthy.invalid());
-    ASSERT_TRUE(failed.newTaskOK(blockA, viaMsgSelf([&](SafePtr<void>) {
+    ASSERT_TRUE(failed.newTaskOK(blockEntry_1, viaMsgSelf([&](SafePtr<void>) {
         this->doneTasks_.push_back(2);
         EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
     })));
-    ASSERT_TRUE(healthy.newTaskOK(blockB, [](SafePtr<void>) {}));  // the other execution slot
+    ASSERT_TRUE(healthy.newTaskOK(blockEntry_2, [](SafePtr<void>) {}));  // the other execution slot
     ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 21)));
     ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
     ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
@@ -594,8 +594,8 @@ TYPED_TEST(LimitThreadBackTest, GOLD_overflowFailsOnlySubmittingStrand)
     ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13)))
         << "REQ: the healthy service can queue without a prior buffer query";
     EXPECT_EQ(3u, limiter.nBuf());
-    g_blockA.store(false);
-    g_blockB.store(false);
+    g_blockEntryFlag_1 = false;
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
     EXPECT_EQ(std::vector<int>({2, 11, 12, 13}), this->doneTasks_);
@@ -609,15 +609,15 @@ TYPED_TEST(LimitThreadBackTest, GOLD_fullQueueDoesNotEvictOtherStrand)
 {
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(2, 1);
-    ReleaseBlocks release;
-    g_blockA.store(true);
-    g_blockB.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
+    g_blockEntryFlag_2 = true;
     auto failed = limiter.tryStartStrand();
     auto healthy = limiter.tryStartStrand();
     ASSERT_FALSE(failed.invalid());
     ASSERT_FALSE(healthy.invalid());
-    ASSERT_TRUE(healthy.newTaskOK(blockA, noteBack(this->doneTasks_, 21)));
-    ASSERT_TRUE(healthy.newTaskOK(blockB, noteBack(this->doneTasks_, 22)));
+    ASSERT_TRUE(healthy.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 21)));
+    ASSERT_TRUE(healthy.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 22)));
     EXPECT_EQ(2u, limiter.nFut());
     ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 23)));
     EXPECT_EQ(1u, limiter.nBuf());
@@ -625,8 +625,8 @@ TYPED_TEST(LimitThreadBackTest, GOLD_fullQueueDoesNotEvictOtherStrand)
     EXPECT_TRUE(failed.invalid());
     EXPECT_EQ(0, g_unexpectedEntries.load());
     EXPECT_EQ(1u, limiter.nBuf());  // the failed user evicted none of the healthy backlog
-    g_blockA.store(false);
-    g_blockB.store(false);
+    g_blockEntryFlag_1 = false;
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());  // two workers need not finish in dispatch order
     EXPECT_EQ(std::vector<int>({21, 22, 23}), this->doneTasks_);
@@ -701,15 +701,15 @@ TYPED_TEST(LimitThreadBackTest, GOLD_limiterDiesFirst_strandRefuses)
     Strand strand;
     {
         LimitThreadBack<TypeParam> limiter(1, 4);
-        ReleaseBlocks release;
-        g_blockA.store(true);
+        ReleaseBlockEntries release;
+        g_blockEntryFlag_1 = true;
         strand = limiter.tryStartStrand();
         ASSERT_FALSE(strand.invalid());
         EXPECT_TRUE(limiter.tryStartStrand().invalid());
-        ASSERT_TRUE(strand.newTaskOK(blockA, [](SafePtr<void>) {}));
+        ASSERT_TRUE(strand.newTaskOK(blockEntry_1, [](SafePtr<void>) {}));
         ASSERT_TRUE(strand.newTaskOK(unexpectedEntry, unexpectedBack()));
         EXPECT_EQ(1u, limiter.nBuf());
-        g_blockA.store(false);
+        g_blockEntryFlag_1 = false;
     }
     timedwait(0, 0);  // destructor joined the worker, which may already have pinged
     EXPECT_TRUE(strand.invalid());
@@ -775,26 +775,28 @@ TYPED_TEST(LimitThreadBackTest, rawBack_takesSecond_limitRefuses)
     EXPECT_EQ(std::vector<int>({1}), limitedRan);
 }
 
-TYPED_TEST(LimitThreadBackTest, zeroBuf_meansMaxBuf_admittedStrandQueues)
+TYPED_TEST(LimitThreadBackTest, zeroBufIsDefaultBuf)
 {
-    LimitThreadBack<TypeParam> limiter(1, 0);
-    ReleaseBlocks release;
-    g_blockA.store(true);
+    LimitThreadBack<TypeParam> limiter(1, 0);  // test 0=default
+
+    // create:
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
-    ASSERT_TRUE(strand.newTaskOK(blockA, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2)))
-        << "REQ: aMaxBuf=0 is MAX_BUF, so the accepted strand queues";
-    EXPECT_FALSE(strand.invalid());
-    EXPECT_EQ(1u, limiter.nBuf());
-    g_blockA.store(false);
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(strand.newTaskOK(quickEntry,   noteBack(this->doneTasks_, 2)))
+        << "REQ: aMaxBuf=0 is MAX_BUF, so accepted 2nd task";
+    EXPECT_EQ(1u, limiter.nBuf()) << "REQ: 2nd task in queue";
+
+    // run:
+    g_blockEntryFlag_1 = false;
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
-    // Queued work leaves the strand once it starts; the same strand can submit again.
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)))
-        << "REQ: the same strand accepts another task after the queue has run";
+
+    // cov:
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)));
     mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_);
+    EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_) << "previous garbage tasks not block 3rd task";
 }
 
 TYPED_TEST(LimitThreadBackTest, zeroFly_stillAccepts)
@@ -823,16 +825,16 @@ TYPED_TEST(LimitThreadBackTest, oversizeFly_usesDefault)
 TYPED_TEST(LimitThreadBackTest, oversizeBuf_usesMaxBuf_admittedStrandQueues)
 {
     LimitThreadBack<TypeParam> limiter(1, size_t(-1));
-    ReleaseBlocks release;
-    g_blockA.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
     auto strand = limiter.tryStartStrand();
     ASSERT_FALSE(strand.invalid());
-    ASSERT_TRUE(strand.newTaskOK(blockA, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2)))
         << "REQ: aMaxBuf above MAX_BUF is MAX_BUF, so the accepted strand queues";
     EXPECT_FALSE(strand.invalid());
     EXPECT_EQ(1u, limiter.nBuf());
-    g_blockA.store(false);
+    g_blockEntryFlag_1 = false;
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
 }
@@ -907,12 +909,12 @@ TYPED_TEST(LimitThreadBackTest, completionRefusesNewStrand_preservesQueuedContin
         EXPECT_TRUE(limiter.isOverload()) << "REQ: completion frees an execution slot, not the user";
         EXPECT_TRUE(limiter.tryStartStrand().invalid());
     })));
-    ReleaseBlocks release;
-    g_blockB.store(true);
-    ASSERT_TRUE(strand.newTaskOK(blockB, noteBack(this->doneTasks_, 11)));
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_2 = true;
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 11)));
     pumpQueuedMsg(limiter);  // before the continuation's own callback
     EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
-    g_blockB.store(false);
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1, 11}), this->doneTasks_);
 }
@@ -921,24 +923,24 @@ TYPED_TEST(LimitThreadBackTest, completionRefusesNewStrand_preservesQueuedContin
 TYPED_TEST(LimitThreadBackTest, backFN_outerOverload_isKept)
 {
     LimitThreadBack<TypeParam> limiter(1, 4);
-    ReleaseBlocks release;
-    g_blockA.store(true);
+    ReleaseBlockEntries release;
+    g_blockEntryFlag_1 = true;
     auto strand = limiter.tryStartStrand();
     ASSERT_FALSE(strand.invalid());
-    ASSERT_TRUE(strand.newTaskOK(blockA, viaMsgSelf([&](SafePtr<void>) {
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, viaMsgSelf([&](SafePtr<void>) {
         limiter.outerOverload(true);
     })));
-    g_blockB.store(true);
-    ASSERT_TRUE(strand.newTaskOK(blockB, noteBack(this->doneTasks_, 2)));
+    g_blockEntryFlag_2 = true;
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
     EXPECT_EQ(1u, limiter.nBuf()) << "REQ: the slot is full, so the continuation queues";
-    g_blockA.store(false);
+    g_blockEntryFlag_1 = false;
 
     pumpQueuedMsg(limiter);
     EXPECT_TRUE(limiter.isOverload()) << "REQ: backFN's outerOverload(true) stays";
     EXPECT_EQ(0u, limiter.nBuf()) << "REQ: the freed slot runs the backlog while outer stays";
     EXPECT_EQ(1u, limiter.nFut());
     EXPECT_TRUE(this->doneTasks_.empty());
-    g_blockB.store(false);
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({2}), this->doneTasks_);
     strand = {};
