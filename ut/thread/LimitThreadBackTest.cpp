@@ -847,24 +847,27 @@ TYPED_TEST(LimitThreadBackTest, nullBack_refuses)
     EXPECT_FALSE(strand.newTaskOK(quickEntry, {})) << "REQ: a null callback is refused";
 }
 
-// A null entry does not run and does not take the caller's object.
-// failBack_ still owns the result: a throwing callback is caught, and the strand stays usable.
 TYPED_TEST(LimitThreadBackTest, nullEntry_keepsArg_throwIsCaught)
 {
     LimitThreadBack<TypeParam> limiter(1);
     auto strand = limiter.tryStartStrand();
     ASSERT_FALSE(strand.invalid());
+
     using Entry = SafePtrOver<void>(*)(SafePtrOver<int>);
     Entry nullEntry = nullptr;
     auto kept = make_over<int>(3);
     bool called = false;
-    EXPECT_TRUE(strand.newTaskOK(nullEntry, [&](SafePtr<void> ret) {
-        EXPECT_FALSE(ret);
-        called = true;
-        throw 1;
-    }, std::move(kept)));
-    EXPECT_TRUE(called);
-    EXPECT_TRUE(kept);
+    EXPECT_TRUE(strand.newTaskOK(
+        nullEntry,  // test: invalid entry
+        [&](SafePtr<void> ret) {  // back fn
+            EXPECT_FALSE(ret);
+            called = true;
+            throw 1;  // test: cov throw in back fn
+        },
+        std::move(kept)  // test: entry's arg
+    ));
+    EXPECT_TRUE(called) << "REQ: back fn is called immediately - no crash no wait entry fn";
+    EXPECT_TRUE(kept)   << "REQ: the arg is kept";
 }
 
 namespace
