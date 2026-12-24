@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <malloc.h>
 #include <unistd.h>
 
 #include "UniLog.hpp"
@@ -35,6 +36,13 @@ inline size_t rssBytes()
         std::fclose(f);
     }
     return rss;
+}
+
+// glibc live bytes: arena allocations plus large mmap blocks. rss-heap is memory malloc kept free
+inline size_t heapBytes() noexcept
+{
+    const auto info = mallinfo2();
+    return info.uordblks + info.hblkhd;
 }
 
 inline void soakReplayLine()

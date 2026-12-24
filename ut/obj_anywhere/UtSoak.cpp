@@ -42,6 +42,7 @@ struct SoakIterListener : testing::EmptyTestEventListener
         auto nEv = [](auto p) { return p ? p->evNames().size() : 0u; };
         std::cerr << "iter=" << it << " seed=" << ut.random_seed()
             << " rss=" << rssBytes()
+            << " heap=" << heapBytes()
             << " nEv=" << nEv(ObjAnywhere::getObj<MinRmEvDom>().get())
             << ',' << nEv(ObjAnywhere::getObj<MaxNofreeDom>().get())
             << ',' << nEv(ObjAnywhere::getObj<MaxDom>().get())

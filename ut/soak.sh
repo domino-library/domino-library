@@ -20,12 +20,16 @@
 #   . PARA dom w/o rmEvOK: make no sense in soad
 #   . ThPoolBack.performance: low ROI
 #   . GOLD_entryFn_notify_insteadof_timeout: GTEST_SKIP in case (wall-clock vs nice)
-# - smart soak: real malloc; rss= is the leak signal (stays flat)
-# - asan rss climbs with every thread ever created (dead context kept); not a program leak
+# - smart soak: real malloc; heap= is the leak signal (stays flat)
+# - asan/tsan rss climbs with every thread ever created (dead context kept); not a program leak
 #   . hard_rss_limit_mb = 40% RAM: asan Die() prints debug info before OOM SIGKILL
-#   . ASAN_OPTIONS=hard_rss_limit_mb=<mb> impact asan only (no/little mem inc in tsan/smart)
+#   . ASAN_OPTIONS=hard_rss_limit_mb=<mb> impact asan only
+#   . asan/tsan: a new process every 2000 iterations; only exit frees dead-thread records.
+#     seed continues. a non-zero exit stops the soak. smart stays one process.
+#   . smart heap slope: python3 tools/soak_slope.py soak.log.1 soak.log
+#     asan/tsan heap=0; rss growth is sanitizer thread records, not judged here
 # - MALLOC_ARENA_MAX=1: glibc arenas only; asan/tsan replace malloc
-# - lsan checks at exit; this loop does not. still-reachable growth shows only as smart rss
+# - lsan checks at exit; this loop does not. still-reachable growth shows only as smart heap
 # - screen tail survives crash: soak.log + soak.log.1 (~10MB each) in the build dir; usage:
 #   tail -n 40 ~/dom/build/soak.log
 #   tail -n 40 ~/dom/build-smart/soak.log
@@ -46,9 +50,59 @@ exec > >(tee -p >(LC_ALL=C awk -v f=soak.log 'BEGIN {
 SEED="${SEED:-$(( ($(date +%s) + $$) % 99999 + 1 ))}"
 echo "initial_seed=${SEED}"
 export ASAN_OPTIONS="hard_rss_limit_mb=$(awk '/^MemTotal:/ {print int($2 / 1024 * 2 / 5)}' /proc/meminfo):${ASAN_OPTIONS:-}"
-# --gtest_color: gtest drops color when stdout is not a tty.
-SOAK=1 TRACE_OFF=1 MALLOC_ARENA_MAX=1 nice -n 19 ./ut_exe \
-    --gtest_color=yes --gtest_shuffle --gtest_repeat=-1 --gtest_brief=1 \
-    --gtest_random_seed="${SEED}" \
-    --gtest_filter='PARA/*:LoadTest*:MtInQueue*:ThPoolBackTest.*:AsyncBackTest.*:-ThPoolBackTest.performance' \
-    "$@"
+
+run_ut() {  # $1=repeat; the rest overrides gtest flags
+    local n=$1
+    shift
+    # --gtest_color: gtest drops color when stdout is not a tty.
+    SOAK=1 TRACE_OFF=1 MALLOC_ARENA_MAX=1 nice -n 19 ./ut_exe \
+        --gtest_color=yes --gtest_shuffle --gtest_repeat="$n" --gtest_brief=1 \
+        --gtest_random_seed="${SEED}" \
+        --gtest_filter='PARA/*:LoadTest*:MtInQueue*:ThPoolBackTest.*:AsyncBackTest.*:-ThPoolBackTest.performance' \
+        "$@"
+}
+
+slope_py="$(cd "$(dirname "$0")/.." && pwd)/tools/soak_slope.py"
+check_slope() {  # 0 ok, 1 leak, 2 skip (short run / asan / tsan)
+    python3 "$slope_py" soak.log.1 soak.log
+}
+
+# smart/plain, or replay with its own --gtest_repeat: one process
+# ut_exe stays in the foreground so Ctrl-C reaches it; the watcher only reads the log
+if ! ldd ./ut_exe | grep -qE 'libasan|libtsan' || [[ " $* " == *" --gtest_repeat"* ]]; then
+    (
+        while sleep 60 && kill -0 $$ 2>/dev/null; do
+            out=$(check_slope 2>&1)
+            st=$?
+            [[ $st -eq 2 ]] && continue  # not enough data yet
+            echo "$out"
+            [[ $st -eq 1 ]] || continue
+            echo "soak_slope failed"
+            pkill -TERM -P $$ -x ut_exe
+            exit
+        done
+    ) &
+    watch=$!
+    trap 'kill "$watch" 2>/dev/null' EXIT
+    run_ut -1 "$@"
+    st=$?
+    kill "$watch" 2>/dev/null || true
+    trap - EXIT
+    [[ $st -eq 0 ]] || exit "$st"
+    # replay can finish before the 60s watcher has 140 post-warmup samples
+    if [[ " $* " == *" --gtest_repeat"* ]]; then
+        sleep 2  # awk syncs soak.log about once a second
+        check_slope
+        cst=$?
+        [[ $cst -eq 1 ]] && exit 1
+    fi
+    exit 0
+fi
+
+# asan/tsan keep a record of every dead thread; only process exit frees it
+N=2000
+while run_ut "$N" "$@"; do
+    SEED=$(( (SEED + N - 1) % 99999 + 1 ))
+    echo "next_seed=${SEED}"
+done
+exit 1

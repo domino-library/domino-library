@@ -556,8 +556,8 @@ INSTANTIATE_TYPED_TEST_SUITE_P(PARA, DominoTest, AnyDom);
 // ***********************************************************************************************
 TEST(DominoMemTest, GOLD_perf_mem)  // can pass bybuild/make -j run > /tmp/ut.log
 {
-#ifndef IN_SPECIAL_UT
-    GTEST_SKIP() << "env-sensitive benchmark, run only without -Dci";
+#if !defined(IN_SPECIAL_UT) || defined(SMART_LOG)
+    GTEST_SKIP() << "env-sensitive benchmark; SmartLog keeps TRC in memory, so RSS is not Domino alone";
 #endif
     // all typical ops: newEvent + setPrev + setState(true) + setState(false)
     // - libstdc++ string: SSO threshold=15 chars

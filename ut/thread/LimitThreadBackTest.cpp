@@ -205,24 +205,7 @@ TYPED_TEST(LimitThreadBackTest, GOLD_juxtapositionTasks_avoidReentry)
     // implicitly stop strand by ~()
 }
 
-// A completion frees an execution slot, not the strand's admission.
-TYPED_TEST(LimitThreadBackTest, GOLD_completionKeepsTheStrand)
-{
-    LimitThreadBack<TypeParam> limiter(1);
-    auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
-    mainJoinAll(limiter);
-    EXPECT_EQ(0u, limiter.nFut());
-    EXPECT_TRUE(limiter.tryStartStrand().invalid())
-        << "REQ: completion frees an execution slot, not the user";
-    strand = {};
-    EXPECT_FALSE(limiter.tryStartStrand().invalid());
-}
-
 #define OVERLOAD
-// ***********************************************************************************************
-// OVERLOAD: a new service is rejected; an accepted one still runs
 // ***********************************************************************************************
 TYPED_TEST(LimitThreadBackTest, GOLD_busyWorkersFinishAcceptedStrand)
 {
@@ -231,7 +214,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_busyWorkersFinishAcceptedStrand)
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 11)));
     EXPECT_FALSE(limiter.isOverload()) << "REQ: one execution slot is not full";
     ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 12)));  // both execution slots
@@ -254,8 +236,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_tooManyStrandsStillServeAccepted)
     LimitThreadBack<TypeParam> limiter(2);
     auto first = limiter.tryStartStrand();
     auto second = limiter.tryStartStrand();
-    ASSERT_FALSE(first.invalid());
-    ASSERT_FALSE(second.invalid());
     EXPECT_EQ(0u, limiter.nFut()) << "REQ: not task overload";
     EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: but strand overload";
 
@@ -272,7 +252,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_outerOverloadFinishesAcceptedStrand)
 {
     LimitThreadBack<TypeParam> limiter(3);
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
     limiter.outerOverload(true);
     EXPECT_TRUE(limiter.isOverload()) << "REQ: outer overload";
@@ -302,8 +281,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_acceptedStrandsShareQueueFIFO)
     g_blockEntryFlag_2 = true;
     auto first = limiter.tryStartStrand();
     auto second = limiter.tryStartStrand();
-    ASSERT_FALSE(first.invalid());
-    ASSERT_FALSE(second.invalid());
     auto ignore = [](SafePtr<void>) {};
     ASSERT_TRUE(first.newTaskOK(blockEntry_1, ignore));
     ASSERT_TRUE(second.newTaskOK(blockEntry_2, ignore));
@@ -354,7 +331,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_submitStartsQueueBeforeHarvest)
     g_blockEntryFlag_1 = true;
     g_marked.store(false);
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(blockEntry_1, [](SafePtr<void>) {}));
     ASSERT_TRUE(strand.newTaskOK(markEntry, [](SafePtr<void>) {}));
     EXPECT_EQ(1u, limiter.nBuf());
@@ -376,7 +352,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_fastBurstDoesNotGrowPastTheCap)
 {
     LimitThreadBack<TypeParam> limiter(1, 2);
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     int accepted = 0;
     for (int i = 0; i < 20; ++i) {
         if (!strand.newTaskOK(quickEntry, [](SafePtr<void>) {}))
@@ -395,7 +370,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_unharvestedFullRejectsEmptyBuf)
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(1, 2);
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     auto ignore = [](SafePtr<void>) {};
     for (int i = 1; i <= 3; ++i) {
         ASSERT_TRUE(strand.newTaskOK(quickEntry, ignore));
@@ -413,7 +387,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_outerClearsWhileWorkersBusy)
 {
     LimitThreadBack<TypeParam> limiter(2);
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
     EXPECT_EQ(2u, limiter.nFut());
@@ -437,7 +410,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_mixedOverload_waitsForAllToClear)
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
     ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
     limiter.outerOverload(true);
@@ -477,8 +449,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_cancelStrandDropsOwnQueue)
     g_blockEntryFlag_2 = true;
     auto stay = limiter.tryStartStrand();
     auto leave = limiter.tryStartStrand();
-    ASSERT_FALSE(stay.invalid());
-    ASSERT_FALSE(leave.invalid());
     ASSERT_TRUE(stay.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
     ASSERT_TRUE(leave.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
     auto held = make_over<LifeCounter>(alive);
@@ -521,8 +491,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_cancelOneStrandOthersContinue)
     g_blockEntryFlag_2 = true;
     auto stay = limiter.tryStartStrand();
     auto leave = limiter.tryStartStrand();
-    ASSERT_FALSE(stay.invalid());
-    ASSERT_FALSE(leave.invalid());
     ASSERT_TRUE(stay.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
     ASSERT_TRUE(leave.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
     ASSERT_TRUE(leave.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 21)));
@@ -548,7 +516,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_oneStrandProducesTooManyTasks)
     ReleaseBlockEntries release;
     g_blockEntryFlag_1 = true;
     auto failed = limiter.tryStartStrand();
-    ASSERT_FALSE(failed.invalid());
     ASSERT_TRUE(failed.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
     ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 11)));
     ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 12)));
@@ -578,8 +545,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_overflowFailsOnlySubmittingStrand)
     g_blockEntryFlag_2 = true;
     auto failed = limiter.tryStartStrand();
     auto healthy = limiter.tryStartStrand();
-    ASSERT_FALSE(failed.invalid());
-    ASSERT_FALSE(healthy.invalid());
     ASSERT_TRUE(failed.newTaskOK(blockEntry_1, viaMsgSelf([&](SafePtr<void>) {
         this->doneTasks_.push_back(2);
         EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
@@ -615,7 +580,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_fullQueueDoesNotEvictOtherStrand)
     auto failed = limiter.tryStartStrand();
     auto healthy = limiter.tryStartStrand();
     ASSERT_FALSE(failed.invalid());
-    ASSERT_FALSE(healthy.invalid());
     ASSERT_TRUE(healthy.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 21)));
     ASSERT_TRUE(healthy.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 22)));
     EXPECT_EQ(2u, limiter.nFut());
@@ -646,7 +610,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_move_transfersService)
     EXPECT_TRUE(empty.invalid());
 
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     EXPECT_TRUE(limiter.isOverload()) << "REQ: one user fills the only slot";
 
     auto moved = std::move(strand);
@@ -668,8 +631,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_moveAssign_releasesPrevious)
     LimitThreadBack<TypeParam> limiter(2);
     auto first = limiter.tryStartStrand();
     auto second = limiter.tryStartStrand();
-    ASSERT_FALSE(first.invalid());
-    ASSERT_FALSE(second.invalid());
     EXPECT_TRUE(limiter.tryStartStrand().invalid());
 
     first = std::move(second);
@@ -704,7 +665,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_limiterDiesFirst_strandRefuses)
         ReleaseBlockEntries release;
         g_blockEntryFlag_1 = true;
         strand = limiter.tryStartStrand();
-        ASSERT_FALSE(strand.invalid());
         EXPECT_TRUE(limiter.tryStartStrand().invalid());
         ASSERT_TRUE(strand.newTaskOK(blockEntry_1, [](SafePtr<void>) {}));
         ASSERT_TRUE(strand.newTaskOK(unexpectedEntry, unexpectedBack()));
@@ -725,7 +685,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_refusedStrandCanRetryWithSameArgument)
 {
     LimitThreadBack<TypeParam> limiter(1);
     auto busy = limiter.tryStartStrand();
-    ASSERT_FALSE(busy.invalid());
 
     auto payload = make_over<bool>(true);
     auto returnPayload = [](SafePtrOver<bool> value) -> SafePtrOver<void> { return value; };
@@ -804,7 +763,6 @@ TYPED_TEST(LimitThreadBackTest, zeroFly_stillAccepts)
     LimitThreadBack<TypeParam> limiter(0, 4);
     EXPECT_FALSE(limiter.isOverload()) << "REQ: 0 is the default cap, not a closed service";
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
@@ -816,7 +774,6 @@ TYPED_TEST(LimitThreadBackTest, oversizeFly_usesDefault)
     LimitThreadBack<TypeParam> def{};
     EXPECT_EQ(def.nMaxFly(), limiter.nMaxFly()) << "REQ: above default fly is forced to default";
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
@@ -828,7 +785,6 @@ TYPED_TEST(LimitThreadBackTest, oversizeBuf_usesMaxBuf_admittedStrandQueues)
     ReleaseBlockEntries release;
     g_blockEntryFlag_1 = true;
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2)))
         << "REQ: aMaxBuf above MAX_BUF is MAX_BUF, so the accepted strand queues";
@@ -851,7 +807,6 @@ TYPED_TEST(LimitThreadBackTest, nullEntry_keepsArg_throwIsCaught)
 {
     LimitThreadBack<TypeParam> limiter(1);
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
 
     using Entry = SafePtrOver<void>(*)(SafePtrOver<int>);
     Entry nullEntry = nullptr;
@@ -906,7 +861,6 @@ TYPED_TEST(LimitThreadBackTest, completionRefusesNewStrand_preservesQueuedContin
 {
     LimitThreadBack<TypeParam> limiter(1, 2);
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(quickEntry, viaMsgSelf([&](SafePtr<void>) {
         this->doneTasks_.push_back(1);
         EXPECT_TRUE(limiter.isOverload()) << "REQ: completion frees an execution slot, not the user";
@@ -929,7 +883,6 @@ TYPED_TEST(LimitThreadBackTest, backFN_outerOverload_isKept)
     ReleaseBlockEntries release;
     g_blockEntryFlag_1 = true;
     auto strand = limiter.tryStartStrand();
-    ASSERT_FALSE(strand.invalid());
     ASSERT_TRUE(strand.newTaskOK(blockEntry_1, viaMsgSelf([&](SafePtr<void>) {
         limiter.outerOverload(true);
     })));

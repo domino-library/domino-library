@@ -159,7 +159,7 @@ void Domino::pureRmLink_(Event aValidEv, EvLinks& aMyLinks, EvLinks& aNeighborLi
 {
     pureRmPeers_(aValidEv, findPeerEVs(aValidEv, aMyLinks), aNeighborLinks);
     if (aValidEv < aMyLinks.size())
-        aMyLinks[aValidEv].clear();
+        EVs().swap(aMyLinks[aValidEv]);  // free capacity: a recycled slot must not keep its old fan-in
 }
 
 // ***********************************************************************************************
@@ -231,7 +231,7 @@ void Domino::rmEv_(Event aValidEv) noexcept
     // - Clearing first erases the empty-name tile (an empty name is valid) and leaves this name on the removed slot.
     pureSetStateOK_(aValidEv, false);  // its trace also prints that name
     en_ev_.erase(evName_(aValidEv));
-    ev_en_[aValidEv].clear();
+    EvName().swap(ev_en_[aValidEv]);  // free capacity: a recycled slot must not keep its old name buffer
     HID("[Domino] ev=" << aValidEv);
 
     // deduce impacted; safer to dup-deduce same ev

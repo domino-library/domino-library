@@ -7,6 +7,8 @@
 // ***********************************************************************************************
 #include <gtest/gtest.h>
 #include <set>
+#include <string>
+#include <vector>
 
 #include "UtInitObjAnywhere.hpp"
 
@@ -156,10 +158,51 @@ TYPED_TEST_P(RmDomTest, GOLD_nGo_fullLifecycle_createUseRmRepeat)
     EXPECT_LT(probe, nSlot1) << "REQ: probe reuses a recycled slot";
 }
 
+TYPED_TEST_P(RmDomTest, bugFix_rmEvReleasesRecycledCapacity)
+{
+    // soakReuseDom records every new name until the next SetUp. That recorder is not Domino state.
+    auto* const hook = Domino::newEvHook_forUt;
+    Domino::newEvHook_forUt = nullptr;
+    const bool trace0 = traceOn_;
+    traceOn_ = false;  // SmartLog keeps TRC text; this check is about Domino capacity
+
+    constexpr int nPrev = 512;
+    constexpr int nWarm = 2;
+    constexpr int nRound = 120;
+    auto cycle = [&](int round) {
+        Domino::SimuEvents prevs;
+        std::vector<Domino::EvName> names;
+        names.reserve(nPrev);
+        for (int i = 0; i < nPrev; ++i) {
+            names.push_back("cap-prev-" + std::to_string(round) + "-" + std::to_string(i) + std::string(48, 'p'));
+            prevs.emplace(names.back(), true);
+        }
+        const Domino::EvName hub = "cap-hub-" + std::to_string(round) + std::string(48, 'h');
+        PARA_DOM->setPrev(hub, prevs);
+        EXPECT_TRUE(PARA_DOM->rmEvOK(hub));
+        for (auto&& name : names)
+            EXPECT_TRUE(PARA_DOM->rmEvOK(name));
+    };
+
+    for (int round = 0; round < nWarm; ++round)
+        cycle(round);
+    const auto heap0 = heapBytes();
+    for (int round = nWarm; round < nWarm + nRound; ++round)
+        cycle(round);
+    const auto heap1 = heapBytes();
+    traceOn_ = trace0;
+    Domino::newEvHook_forUt = hook;
+
+    EXPECT_LE(heap1, heap0 + 64 * 1024)
+        << "REQ: recycled slots must not keep old prev or EvName capacity"
+        << " heap0=" << heap0 << " heap1=" << heap1;
+}
+
 REGISTER_TYPED_TEST_SUITE_P(RmDomTest
     , GOLD_rm_dom_resrc
     , GOLD_reuse_ev
     , bugFix_recycleShallNotGrowInternalStateSpace
+    , bugFix_rmEvReleasesRecycledCapacity
     , doubleRemove_rejected
     , rmMiddle_thenRebuildLink_noFalseLoop
     , GOLD_nGo_fullLifecycle_createUseRmRepeat
