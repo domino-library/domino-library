@@ -31,7 +31,7 @@ jobs:
         fail=0
         while IFS= read -r f; do
           case "$f" in
-            src/safe_mem/SafePtrOver.hpp|ut/safe_mem/SafePtrOverTest.cpp|src/thread/MT_SafeThEntryFN.hpp|src/thread/MT_SafeThEntryFN.cpp|src/thread/LimitThreadBack.hpp|ut/thread/LimitThreadBackTest.cpp|src/thread/Strand.hpp|src/thread/Strand.cpp|src/domino/StrandDom.hpp|ut/domino/StrandDomTest.cpp)
+            src/safe_mem/SafePtrOver.hpp|ut/safe_mem/SafePtrOverTest.cpp|src/thread/MT_SafeThEntryFN.hpp|src/thread/MT_SafeThEntryFN.cpp|src/thread/LimitThreadBack.hpp|ut/thread/LimitThreadBackTest.cpp|src/thread/Strand.hpp|src/thread/Strand.cpp|src/domino/StrandDom.hpp|ut/domino/StrandDomTest.cpp|tools/soak_slope.py)
               grep -q 'SPDX-License-Identifier: PolyForm-Small-Business-1.0.0' "$f" || { echo "FAIL $f: SPDX"; fail=1; } ;;
             *)
               grep -q 'SPDX-License-Identifier: BSD-3-Clause' "$f" || { echo "FAIL $f: SPDX"; fail=1; } ;;
@@ -51,12 +51,13 @@ jobs:
 
     # fair-sched: default lets the thread that just ran keep the CPU, so a logger can starve its peer
     # LoadTest: one ~70k-event graph per case. valgrind -O0 with HID does not finish it here.
+    # bugFix_rmEvReleasesRecycledCapacity: mallinfo2 counts memcheck's freed-block queue slack
     - name: ut
-      run: SLICE=always-malloc G_DEBUG=gc-friendly valgrind -v --tool=memcheck --fair-sched=yes --leak-check=full --num-callers=40 --log-file=build-cov/cov.valgrind.log --error-exitcode=6 ./build-cov/ut_exe --gtest_brief=1 --gtest_filter=-LoadTest*
+      run: SLICE=always-malloc G_DEBUG=gc-friendly valgrind -v --tool=memcheck --fair-sched=yes --leak-check=full --num-callers=40 --log-file=build-cov/cov.valgrind.log --error-exitcode=6 ./build-cov/ut_exe --gtest_brief=1 --gtest_filter=-LoadTest*:*bugFix_rmEvReleasesRecycledCapacity
 
     # Same coverage build, no valgrind. gcda merges with the run above.
     - name: loadtest coverage
-      run: ./build-cov/ut_exe --gtest_brief=1 --gtest_filter=LoadTest*
+      run: ./build-cov/ut_exe --gtest_brief=1 --gtest_filter=LoadTest*:*bugFix_rmEvReleasesRecycledCapacity
 
     - name: install gcovr
       run: pip install gcovr

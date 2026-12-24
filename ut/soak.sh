@@ -63,6 +63,7 @@ run_ut() {  # $1=repeat; the rest overrides gtest flags
 }
 
 slope_py="$(cd "$(dirname "$0")/.." && pwd)/tools/soak_slope.py"
+[[ -f "$slope_py" ]] || { echo "missing $slope_py"; exit 1; }
 check_slope() {  # 0 ok, 1 leak, 2 skip (short run / asan / tsan)
     python3 "$slope_py" soak.log.1 soak.log
 }
