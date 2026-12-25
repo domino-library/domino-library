@@ -24,7 +24,7 @@
 # - asan/tsan rss climbs with every thread ever created (dead context kept); not a program leak
 #   . hard_rss_limit_mb = 40% RAM: asan Die() prints debug info before OOM SIGKILL
 #   . ASAN_OPTIONS=hard_rss_limit_mb=<mb> impact asan only
-#   . asan/tsan: a new process every 2000 iterations; only exit frees dead-thread records.
+#   . asan/tsan: a new process every 4000 iterations; only exit frees dead-thread records.
 #     seed continues. a non-zero exit stops the soak. smart stays one process.
 #   . smart heap slope: python3 tools/soak_slope.py soak.log.1 soak.log
 #     asan/tsan heap=0; rss growth is sanitizer thread records, not judged here
@@ -90,7 +90,7 @@ if ! ldd ./ut_exe | grep -qE 'libasan|libtsan' || [[ " $* " == *" --gtest_repeat
     kill "$watch" 2>/dev/null || true
     trap - EXIT
     [[ $st -eq 0 ]] || exit "$st"
-    # replay can finish before the 60s watcher has 140 post-warmup samples
+    # replay can finish before the 60s watcher has 400 post-warmup samples
     if [[ " $* " == *" --gtest_repeat"* ]]; then
         sleep 2  # awk syncs soak.log about once a second
         check_slope
@@ -101,7 +101,7 @@ if ! ldd ./ut_exe | grep -qE 'libasan|libtsan' || [[ " $* " == *" --gtest_repeat
 fi
 
 # asan/tsan keep a record of every dead thread; only process exit frees it
-N=2000
+N=4000
 while run_ut "$N" "$@"; do
     SEED=$(( (SEED + N - 1) % 99999 + 1 ))
     echo "next_seed=${SEED}"

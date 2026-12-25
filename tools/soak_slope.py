@@ -7,11 +7,11 @@
 """
 REQ: judge smart soak heap growth from soak.log; asan/tsan heap=0 is not a leak signal
 usage: python3 tools/soak_slope.py soak.log.1 soak.log
-exit: 0 slope ok; 1 slope > 8 KiB/iter; 2 not enough data / not a smart build
+exit: 0 slope ok; 1 slope > 2.5 KiB/iter; 2 not enough data / not a smart build
 """
 import re, sys
 
-WARM, MIN_N, LIMIT = 100, 140, 8.0  # iterations, iterations, KiB/iter
+WARM, MIN_N, LIMIT = 100, 400, 2.5  # iterations, iterations, KiB/iter
 rows = []
 for path in sys.argv[1:]:  # oldest first: soak.log.1 soak.log
     try:
