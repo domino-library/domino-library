@@ -12,7 +12,7 @@
 //       . a service is a Strand; newTaskOK() is a Strand of one task
 //       . keep handling or buffering accepted strands' tasks (FIFO); reject new and failed strands'
 //       . if buffer full (rare): fail the coming task's strand (simple)
-//       . overload can be external (cpu/mem/network/disk/..), internal (thread/..), or both
+//       . overload can be external (cpu/mem/network/disk/..), internal (thread/strand/..), or mixed
 //     . usr can end/abort an accepted strand
 //     * on ThreadBack/time-cost only: real painpoint, most & common
 //   . usr cost:

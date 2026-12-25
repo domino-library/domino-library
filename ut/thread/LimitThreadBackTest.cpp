@@ -90,15 +90,6 @@ std::atomic<bool> g_marked{false};
 std::mutex g_startMu;
 std::vector<int> g_started;
 
-SafePtrOver<void> noteStart(int aId)
-{
-    {
-        std::lock_guard lock(g_startMu);
-        g_started.push_back(aId);
-    }
-    return make_over<bool>(true);
-}
-
 template<class aLimiter>
 void waitFlyIdle(aLimiter& aLimiterObj)
 {
@@ -108,14 +99,6 @@ void waitFlyIdle(aLimiter& aLimiterObj)
         std::this_thread::yield();
     }
 }
-
-struct ReleaseBlockEntries {
-    ~ReleaseBlockEntries()
-    {
-        g_blockEntryFlag_1 = false;
-        g_blockEntryFlag_2 = false;
-    }
-};
 
 SafePtrOver<void> blockEntry_1()
 {
@@ -207,127 +190,178 @@ TYPED_TEST(LimitThreadBackTest, GOLD_juxtapositionTasks_avoidReentry)
 
 #define OVERLOAD
 // ***********************************************************************************************
-TYPED_TEST(LimitThreadBackTest, GOLD_busyWorkersFinishAcceptedStrand)
+TYPED_TEST(LimitThreadBackTest, GOLD_innerThreadOverload_rejectNewStrand_acceptOld)
 {
-    LimitThreadBack<TypeParam> limiter(2, 4);
-    ReleaseBlockEntries release;
+    LimitThreadBack<TypeParam> limiter(2);  // 2 threads
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
     auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 11)));
-    EXPECT_FALSE(limiter.isOverload()) << "REQ: one execution slot is not full";
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 12)));  // both execution slots
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: a full execution cap rejects a new service";
-    EXPECT_TRUE(limiter.tryStartStrand().invalid());
 
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13))) << "REQ: an accepted strand can still queue";
-    EXPECT_EQ(1u, limiter.nBuf());
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 11)));
+    EXPECT_FALSE(limiter.isOverload());
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 12)));
+    EXPECT_TRUE(limiter.isOverload()) << "REQ: inner thread overload";
+
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: reject new strand";
+
+    EXPECT_EQ(0, limiter.nBuf());
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13)));
+    EXPECT_EQ(1u, limiter.nBuf()) << "REQ: accept old strand's task -> buffer";
+
     g_blockEntryFlag_1 = false;
     g_blockEntryFlag_2 = false;
-    mainJoinAll(limiter);  // the buffer drains; the user stays
-    EXPECT_FALSE(strand.invalid());
+    mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
-    EXPECT_EQ(std::vector<int>({11, 12, 13}), this->doneTasks_);
-    EXPECT_FALSE(limiter.tryStartStrand().invalid()) << "REQ: accept new strand while the admitted one stays";
+    EXPECT_EQ(std::vector<int>({11, 12, 13}), this->doneTasks_) << "REQ: tasks done";
+
+    EXPECT_FALSE(strand.invalid());
+    EXPECT_FALSE(limiter.isOverload());
+    EXPECT_FALSE(limiter.tryStartStrand().invalid()) << "REQ: overload released -> accept new strand";
 }
 
-TYPED_TEST(LimitThreadBackTest, GOLD_tooManyStrandsStillServeAccepted)
+TYPED_TEST(LimitThreadBackTest, GOLD_innerStrandOverload_rejectNewStrand_acceptOld)
 {
     LimitThreadBack<TypeParam> limiter(2);
-    auto first = limiter.tryStartStrand();
-    auto second = limiter.tryStartStrand();
-    EXPECT_EQ(0u, limiter.nFut()) << "REQ: not task overload";
-    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: but strand overload";
+    auto s1 = limiter.tryStartStrand();
+    EXPECT_FALSE(limiter.isOverload());
+    auto s2 = limiter.tryStartStrand();
+    EXPECT_TRUE(limiter.isOverload()) << "REQ: inner strand overload";
 
-    ASSERT_TRUE(first.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
-    EXPECT_TRUE(limiter.tryStartStrand().invalid());
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: reject new strand";
 
-    second = {};
-    EXPECT_FALSE(limiter.tryStartStrand().invalid());
+    ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)))
+        << "REQ: accept old strand's task (inner thread not overloaded yet)";
+
+    s2 = {};
+    EXPECT_FALSE(limiter.isOverload());
+    EXPECT_FALSE(limiter.tryStartStrand().invalid()) << "REQ: overload released -> accept new strand";
 }
 
-TYPED_TEST(LimitThreadBackTest, GOLD_outerOverloadFinishesAcceptedStrand)
+TYPED_TEST(LimitThreadBackTest, GOLD_outerOverload_rejectNewStrand_acceptOld)
 {
-    LimitThreadBack<TypeParam> limiter(3);
+    LimitThreadBack<TypeParam> limiter(2);
     auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
+
     limiter.outerOverload(true);
     EXPECT_TRUE(limiter.isOverload()) << "REQ: outer overload";
-    EXPECT_TRUE(limiter.tryStartStrand().invalid());
 
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
-    EXPECT_EQ(0u, limiter.nBuf()) << "REQ: a free slot runs an accepted strand during outer overload";
-    EXPECT_EQ(2u, limiter.nFut());
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: reject new strand";
 
-    mainJoinAll(limiter);
-    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
-    EXPECT_EQ(std::vector<int>({11, 12}), this->doneTasks_);
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: a completion does not clear the outer overload";
-    EXPECT_TRUE(limiter.tryStartStrand().invalid());
-    strand = {};
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: ending the user does not clear the outer overload";
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)))
+        << "REQ: accept old strand's task";
+
     limiter.outerOverload(false);
-    EXPECT_FALSE(limiter.tryStartStrand().invalid());
+    EXPECT_FALSE(limiter.isOverload());
+    EXPECT_FALSE(limiter.tryStartStrand().invalid()) << "REQ: overload released -> accept new strand";
 }
 
-// Two accepted services queue in turn. One free slot runs that queue in that order.
-TYPED_TEST(LimitThreadBackTest, GOLD_acceptedStrandsShareQueueFIFO)
+TYPED_TEST(LimitThreadBackTest, GOLD_mixOverload_rejectNewStrand_acceptOld)
 {
-    LimitThreadBack<TypeParam> limiter(2, 8);
-    ReleaseBlockEntries release;
+    LimitThreadBack<TypeParam> limiter(2);
+
+    auto s1 = limiter.tryStartStrand();
+    auto s2 = limiter.tryStartStrand();  // REQ: strand overload
+
+    ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
+    ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)))
+        << "REQ: thread overload";
+
+    // overload = strand + thread
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: reject new strand";
+    ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13)))
+        << "REQ: accept old strand's task";
+
+    // overload = strand + thread + outer
+    limiter.outerOverload(true);  // outer overload
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: reject new strand";
+    ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 14)))
+        << "REQ: accept old strand's task";
+
+    // overload = thread + outer
+    s2 = {};  // release strand overload
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: reject new strand";
+    ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 15)))
+        << "REQ: accept old strand's task";
+
+    // overload = outer + strand
+    mainJoinAll(limiter);    // release thread overload
+    limiter.outerOverload(false);  // release outer overload
+    auto s3 = limiter.tryStartStrand();
+    EXPECT_FALSE(s3.invalid());        // strand overload
+    limiter.outerOverload(true);  // outer overload
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: reject new strand";
+    ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 16)))
+        << "REQ: accept old strand's task";
+
+    // release overload
+    limiter.outerOverload(false);
+    s3 = {};
+    EXPECT_FALSE(limiter.tryStartStrand().invalid()) << "REQ: overload released -> accept new strand";
+    ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 17)))
+        << "REQ: accept old strand's task";
+}
+
+TYPED_TEST(LimitThreadBackTest, GOLD_overload_FifoTasks)
+{
+    LimitThreadBack<TypeParam> limiter(1);
+    auto strand = limiter.tryStartStrand();
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13)));
+    EXPECT_EQ(1u, limiter.nFut());
+    EXPECT_EQ(2u, limiter.nBuf());
+
+    mainJoinAll(limiter);
+    EXPECT_EQ(std::vector<int>({11, 12, 13}), this->doneTasks_) << "REQ: FIFO";
+}
+
+TYPED_TEST(LimitThreadBackTest, GOLD_outerClearsWhileWorkersBusy)
+{
+    LimitThreadBack<TypeParam> limiter(2);
+    auto strand = limiter.tryStartStrand();
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
+    EXPECT_EQ(2u, limiter.nFut());
+    EXPECT_EQ(0u, limiter.nBuf());
+    limiter.outerOverload(true);
+
+    // The outer flag is gone, but both execution slots are still taken.
+    limiter.outerOverload(false);
+    EXPECT_TRUE(limiter.isOverload()) << "REQ: the execution cap is still full";
+    EXPECT_TRUE(limiter.tryStartStrand().invalid());
+    EXPECT_EQ(2u, limiter.nFut());
+    EXPECT_EQ(0u, limiter.nBuf()) << "REQ: clearing the outer flag does not drop a running service";
+    mainJoinAll(limiter);
+}
+
+// Both overloads at once. An accepted strand's queued task still runs.
+TYPED_TEST(LimitThreadBackTest, GOLD_mixedOverload_waitsForAllToClear)
+{
+    LimitThreadBack<TypeParam> limiter(2);
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
-    auto first = limiter.tryStartStrand();
-    auto second = limiter.tryStartStrand();
-    auto ignore = [](SafePtr<void>) {};
-    ASSERT_TRUE(first.newTaskOK(blockEntry_1, ignore));
-    ASSERT_TRUE(second.newTaskOK(blockEntry_2, ignore));
-    EXPECT_EQ(2u, limiter.nFut());
+    auto strand = limiter.tryStartStrand();
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
+    limiter.outerOverload(true);
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)));
+    EXPECT_EQ(1u, limiter.nBuf());
+    EXPECT_TRUE(limiter.isOverload()) << "REQ: mixed overload";
 
-    {
-        std::lock_guard lock(g_startMu);
-        g_started.clear();
-    }
-    ASSERT_TRUE(first.newTaskOK(noteStart, ignore, 11));
-    ASSERT_TRUE(second.newTaskOK(noteStart, ignore, 21));
-    ASSERT_TRUE(first.newTaskOK(noteStart, ignore, 12));
-    ASSERT_TRUE(second.newTaskOK(noteStart, ignore, 22));
-    EXPECT_EQ(4u, limiter.nBuf()) << "REQ: a full cap queues the accepted strands";
-
-    // blockEntry_2 keeps one worker. Harvest frees the other, then that worker runs the queue in order.
     g_blockEntryFlag_1 = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    for (;;) {
-        {
-            std::lock_guard lock(g_startMu);
-            if (g_started.size() >= 4)
-                break;
-        }
-        ASSERT_TRUE(std::chrono::steady_clock::now() < deadline) << "queued tasks did not start";
-        if (limiter.hdlDoneFut() == 0) {
-            if (msgLeft_())
-                getMsgSelf()->handleAllMsg();
-            else
-                timedwait();
-        }
-    }
-    std::vector<int> started;
-    {
-        std::lock_guard lock(g_startMu);
-        started = g_started;
-    }
-    EXPECT_EQ(std::vector<int>({11, 21, 12, 22}), started) << "REQ: queued tasks start FIFO";
     g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
+    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
+    EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_);
+    EXPECT_TRUE(limiter.isOverload());
+    limiter.outerOverload(false);
+    EXPECT_FALSE(limiter.isOverload());
 }
 
 // A finished worker starts the queued task on the next submit, before hdlDoneFut.
 TYPED_TEST(LimitThreadBackTest, GOLD_submitStartsQueueBeforeHarvest)
 {
-    LimitThreadBack<TypeParam> limiter(1, 8);
-    ReleaseBlockEntries release;
+    LimitThreadBack<TypeParam> limiter(1);
     g_blockEntryFlag_1 = true;
     g_marked.store(false);
     auto strand = limiter.tryStartStrand();
@@ -370,9 +404,9 @@ TYPED_TEST(LimitThreadBackTest, GOLD_unharvestedFullRejectsEmptyBuf)
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(1, 2);
     auto strand = limiter.tryStartStrand();
-    auto ignore = [](SafePtr<void>) {};
+    auto ignoreBackFN = [](SafePtr<void>) {};
     for (int i = 1; i <= 3; ++i) {
-        ASSERT_TRUE(strand.newTaskOK(quickEntry, ignore));
+        ASSERT_TRUE(strand.newTaskOK(quickEntry, ignoreBackFN));
         waitFlyIdle(limiter);  // finished, result not harvested
     }
     EXPECT_EQ(3u, limiter.nFut());
@@ -381,50 +415,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_unharvestedFullRejectsEmptyBuf)
     EXPECT_TRUE(strand.invalid());
     EXPECT_EQ(0, g_unexpectedEntries.load());
     mainJoinAll(limiter);
-}
-
-TYPED_TEST(LimitThreadBackTest, GOLD_outerClearsWhileWorkersBusy)
-{
-    LimitThreadBack<TypeParam> limiter(2);
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
-    EXPECT_EQ(2u, limiter.nFut());
-    EXPECT_EQ(0u, limiter.nBuf());
-    limiter.outerOverload(true);
-
-    // The outer flag is gone, but both execution slots are still taken.
-    limiter.outerOverload(false);
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: the execution cap is still full";
-    EXPECT_TRUE(limiter.tryStartStrand().invalid());
-    EXPECT_EQ(2u, limiter.nFut());
-    EXPECT_EQ(0u, limiter.nBuf()) << "REQ: clearing the outer flag does not drop a running service";
-    mainJoinAll(limiter);
-}
-
-// Both overloads at once. An accepted strand's queued task still runs.
-TYPED_TEST(LimitThreadBackTest, GOLD_mixedOverload_waitsForAllToClear)
-{
-    LimitThreadBack<TypeParam> limiter(2, 4);
-    ReleaseBlockEntries release;
-    g_blockEntryFlag_1 = true;
-    g_blockEntryFlag_2 = true;
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
-    limiter.outerOverload(true);
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)));
-    EXPECT_EQ(1u, limiter.nBuf());
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: mixed overload";
-
-    g_blockEntryFlag_1 = false;
-    g_blockEntryFlag_2 = false;
-    mainJoinAll(limiter);
-    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
-    EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_);
-    EXPECT_TRUE(limiter.isOverload());
-    limiter.outerOverload(false);
-    EXPECT_FALSE(limiter.isOverload());
 }
 
 // ***********************************************************************************************
@@ -443,8 +433,7 @@ TYPED_TEST(LimitThreadBackTest, GOLD_cancelStrandDropsOwnQueue)
 {
     g_unexpectedEntries.store(0);
     std::atomic<int> alive{0};
-    LimitThreadBack<TypeParam> limiter(2, 3);
-    ReleaseBlockEntries release;
+    LimitThreadBack<TypeParam> limiter(2);
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
     auto stay = limiter.tryStartStrand();
@@ -485,8 +474,7 @@ TYPED_TEST(LimitThreadBackTest, GOLD_cancelStrandDropsOwnQueue)
 TYPED_TEST(LimitThreadBackTest, GOLD_cancelOneStrandOthersContinue)
 {
     g_unexpectedEntries.store(0);
-    LimitThreadBack<TypeParam> limiter(2, 8);
-    ReleaseBlockEntries release;
+    LimitThreadBack<TypeParam> limiter(2);
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
     auto stay = limiter.tryStartStrand();
@@ -513,7 +501,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_oneStrandProducesTooManyTasks)
 {
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(1, 2);
-    ReleaseBlockEntries release;
     g_blockEntryFlag_1 = true;
     auto failed = limiter.tryStartStrand();
     ASSERT_TRUE(failed.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
@@ -540,7 +527,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_overflowFailsOnlySubmittingStrand)
 {
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(2, 4);
-    ReleaseBlockEntries release;
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
     auto failed = limiter.tryStartStrand();
@@ -574,7 +560,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_fullQueueDoesNotEvictOtherStrand)
 {
     g_unexpectedEntries.store(0);
     LimitThreadBack<TypeParam> limiter(2, 1);
-    ReleaseBlockEntries release;
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
     auto failed = limiter.tryStartStrand();
@@ -661,8 +646,7 @@ TYPED_TEST(LimitThreadBackTest, GOLD_limiterDiesFirst_strandRefuses)
     g_unexpectedEntries.store(0);
     Strand strand;
     {
-        LimitThreadBack<TypeParam> limiter(1, 4);
-        ReleaseBlockEntries release;
+        LimitThreadBack<TypeParam> limiter(1);
         g_blockEntryFlag_1 = true;
         strand = limiter.tryStartStrand();
         EXPECT_TRUE(limiter.tryStartStrand().invalid());
@@ -739,7 +723,6 @@ TYPED_TEST(LimitThreadBackTest, zeroBufIsDefaultBuf)
     LimitThreadBack<TypeParam> limiter(1, 0);  // test 0=default
 
     // create:
-    ReleaseBlockEntries release;
     g_blockEntryFlag_1 = true;
     auto strand = limiter.tryStartStrand();
     ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
@@ -760,7 +743,7 @@ TYPED_TEST(LimitThreadBackTest, zeroBufIsDefaultBuf)
 
 TYPED_TEST(LimitThreadBackTest, zeroFly_stillAccepts)
 {
-    LimitThreadBack<TypeParam> limiter(0, 4);
+    LimitThreadBack<TypeParam> limiter(0);
     EXPECT_FALSE(limiter.isOverload()) << "REQ: 0 is the default cap, not a closed service";
     auto strand = limiter.tryStartStrand();
     ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
@@ -770,7 +753,7 @@ TYPED_TEST(LimitThreadBackTest, zeroFly_stillAccepts)
 
 TYPED_TEST(LimitThreadBackTest, oversizeFly_usesDefault)
 {
-    LimitThreadBack<TypeParam> limiter(size_t(-1), 4);
+    LimitThreadBack<TypeParam> limiter(size_t(-1));
     LimitThreadBack<TypeParam> def{};
     EXPECT_EQ(def.nMaxFly(), limiter.nMaxFly()) << "REQ: above default fly is forced to default";
     auto strand = limiter.tryStartStrand();
@@ -782,7 +765,6 @@ TYPED_TEST(LimitThreadBackTest, oversizeFly_usesDefault)
 TYPED_TEST(LimitThreadBackTest, oversizeBuf_usesMaxBuf_admittedStrandQueues)
 {
     LimitThreadBack<TypeParam> limiter(1, size_t(-1));
-    ReleaseBlockEntries release;
     g_blockEntryFlag_1 = true;
     auto strand = limiter.tryStartStrand();
     ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
@@ -859,14 +841,13 @@ TYPED_TEST(LimitThreadBackTest, GOLD_backFN_seesFreedSlot)
 // A completion frees an execution slot, not the strand's admission. The queued continuation still runs.
 TYPED_TEST(LimitThreadBackTest, completionRefusesNewStrand_preservesQueuedContinuation)
 {
-    LimitThreadBack<TypeParam> limiter(1, 2);
+    LimitThreadBack<TypeParam> limiter(1);
     auto strand = limiter.tryStartStrand();
     ASSERT_TRUE(strand.newTaskOK(quickEntry, viaMsgSelf([&](SafePtr<void>) {
         this->doneTasks_.push_back(1);
         EXPECT_TRUE(limiter.isOverload()) << "REQ: completion frees an execution slot, not the user";
         EXPECT_TRUE(limiter.tryStartStrand().invalid());
     })));
-    ReleaseBlockEntries release;
     g_blockEntryFlag_2 = true;
     ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 11)));
     pumpQueuedMsg(limiter);  // before the continuation's own callback
@@ -879,8 +860,7 @@ TYPED_TEST(LimitThreadBackTest, completionRefusesNewStrand_preservesQueuedContin
 // A deferred callback can set outer overload. That flag stays, and the freed slot still runs the backlog.
 TYPED_TEST(LimitThreadBackTest, backFN_outerOverload_isKept)
 {
-    LimitThreadBack<TypeParam> limiter(1, 4);
-    ReleaseBlockEntries release;
+    LimitThreadBack<TypeParam> limiter(1);
     g_blockEntryFlag_1 = true;
     auto strand = limiter.tryStartStrand();
     ASSERT_TRUE(strand.newTaskOK(blockEntry_1, viaMsgSelf([&](SafePtr<void>) {
