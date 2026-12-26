@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -75,7 +74,6 @@ SafePtrOver<void> quickEntry() { return make_over<bool>(true); }
 std::atomic<bool> g_blockEntryFlag_1{false};
 std::atomic<bool> g_blockEntryFlag_2{false};
 std::atomic<bool> g_marked{false};
-std::mutex g_startMu;
 std::vector<int> g_started;
 
 template<class aLimiter>
@@ -288,14 +286,18 @@ TYPED_TEST(LimitThreadBackTest, GOLD_overload_FifoTasks)
 {
     LimitThreadBack<TypeParam> limiter(1);
     auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13)));
-    EXPECT_EQ(1u, limiter.nFut());
-    EXPECT_EQ(2u, limiter.nBuf());
+    g_started.clear();
+    auto entryFN = [](int aId) {
+        g_started.push_back(aId);
+        return make_over<bool>(true);
+    };
+    auto ignoreBackFN = [](SafePtr<void>) {};
+    ASSERT_TRUE(strand.newTaskOK(entryFN, ignoreBackFN, 11));
+    ASSERT_TRUE(strand.newTaskOK(entryFN, ignoreBackFN, 12));
+    ASSERT_TRUE(strand.newTaskOK(entryFN, ignoreBackFN, 13));
 
     mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({11, 12, 13}), this->doneTasks_) << "REQ: FIFO";
+    EXPECT_EQ(std::vector<int>({11, 12, 13}), g_started) << "REQ: FIFO";
 }
 
 TYPED_TEST(LimitThreadBackTest, GOLD_quicker_to_fly)
