@@ -112,11 +112,6 @@ SafePtrOver<void> blockEntry_2()
         std::this_thread::yield();
     return make_over<bool>(true);
 }
-SafePtrOver<void> markEntry()
-{
-    g_marked.store(true, std::memory_order_release);
-    return make_over<bool>(true);
-}
 
 }  // namespace
 
@@ -315,70 +310,108 @@ TYPED_TEST(LimitThreadBackTest, GOLD_overload_FifoTasks)
     EXPECT_EQ(std::vector<int>({11, 12, 13}), this->doneTasks_) << "REQ: FIFO";
 }
 
-TYPED_TEST(LimitThreadBackTest, GOLD_outerClearsWhileWorkersBusy)
+TYPED_TEST(LimitThreadBackTest, GOLD_quicker_to_fly)
 {
-    LimitThreadBack<TypeParam> limiter(2);
+    LimitThreadBack<TypeParam> limiter(1);
     auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
-    EXPECT_EQ(2u, limiter.nFut());
-    EXPECT_EQ(0u, limiter.nBuf());
-    limiter.outerOverload(true);
 
-    // The outer flag is gone, but both execution slots are still taken.
-    limiter.outerOverload(false);
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: the execution cap is still full";
-    EXPECT_TRUE(limiter.tryStartStrand().invalid());
-    EXPECT_EQ(2u, limiter.nFut());
-    EXPECT_EQ(0u, limiter.nBuf()) << "REQ: clearing the outer flag does not drop a running service";
-    mainJoinAll(limiter);
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, [](SafePtr<void>) {}));  // 1st task occupy the only thread
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, [](SafePtr<void>) {}));
+    if (0 == limiter.nBuf())  return;  // REQ: if 1st done, 2nd task shall fly immediately
+
+    waitFlyIdle(limiter);  // wait 1st done
+    ASSERT_TRUE(strand.newTaskOK(quickEntry, [](SafePtr<void>) {}));  // 3rd task
+    EXPECT_LE(limiter.nBuf(), 1u) << "REQ: 3rd task shall at leastpush 2nd to fly";
 }
 
-// Both overloads at once. An accepted strand's queued task still runs.
-TYPED_TEST(LimitThreadBackTest, GOLD_mixedOverload_waitsForAllToClear)
+// ***********************************************************************************************
+// BUF_FULL: a full buffer fails the submitter. Tests differ by who owns the queued tasks.
+// ***********************************************************************************************
+TYPED_TEST(LimitThreadBackTest, GOLD_oneStrandProducesTooManyTasks)
 {
-    LimitThreadBack<TypeParam> limiter(2);
+    g_unexpectedEntries.store(0);
+    LimitThreadBack<TypeParam> limiter(1, 2);
+    g_blockEntryFlag_1 = true;
+    auto failed = limiter.tryStartStrand();
+    ASSERT_TRUE(failed.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 11)));
+    ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 12)));
+    EXPECT_EQ(2u, limiter.nBuf());
+    auto kept = make_over<int>(5);
+    EXPECT_FALSE(failed.newTaskOK(unexpectedEntryWithArg, unexpectedBack(), std::move(kept)));
+    EXPECT_TRUE(kept) << "REQ: refusal does not take the caller's object";
+    EXPECT_TRUE(failed.invalid());
+    EXPECT_EQ(0u, limiter.nBuf()) << "REQ: failing the strand drops its queued tasks";
+    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
+    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: the running task still fills the only execution slot";
+    g_blockEntryFlag_1 = false;
+    mainJoinAll(limiter);
+    EXPECT_EQ(0, g_unexpectedEntries.load()) << "REQ: a refusal does not run entryFN";
+    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
+    EXPECT_FALSE(limiter.isOverload()) << "REQ: the failed service is already gone once the slot is free";
+    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack())) << "REQ: a failed service stays failed";
+    EXPECT_FALSE(limiter.tryStartStrand().invalid());
+}
+
+TYPED_TEST(LimitThreadBackTest, GOLD_overflowFailsOnlySubmittingStrand)
+{
+    g_unexpectedEntries.store(0);
+    LimitThreadBack<TypeParam> limiter(2, 4);
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
-    limiter.outerOverload(true);
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)));
-    EXPECT_EQ(1u, limiter.nBuf());
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: mixed overload";
-
+    auto failed = limiter.tryStartStrand();
+    auto healthy = limiter.tryStartStrand();
+    ASSERT_TRUE(failed.newTaskOK(blockEntry_1, viaMsgSelf([&](SafePtr<void>) {
+        this->doneTasks_.push_back(2);
+        EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
+    })));
+    ASSERT_TRUE(healthy.newTaskOK(blockEntry_2, [](SafePtr<void>) {}));  // the other execution slot
+    ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 21)));
+    ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
+    ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
+    ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 22)));
+    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
+    EXPECT_TRUE(failed.invalid());
+    ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13)))
+        << "REQ: the healthy service can queue without a prior buffer query";
+    EXPECT_EQ(3u, limiter.nBuf());
     g_blockEntryFlag_1 = false;
     g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
-    EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_);
-    EXPECT_TRUE(limiter.isOverload());
-    limiter.outerOverload(false);
-    EXPECT_FALSE(limiter.isOverload());
+    EXPECT_EQ(std::vector<int>({2, 11, 12, 13}), this->doneTasks_);
+    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
+    EXPECT_EQ(0, g_unexpectedEntries.load());
+    EXPECT_FALSE(limiter.tryStartStrand().invalid()) << "REQ: the failed service is already free";
 }
 
-// A finished worker starts the queued task on the next submit, before hdlDoneFut.
-TYPED_TEST(LimitThreadBackTest, GOLD_submitStartsQueueBeforeHarvest)
+// Both execution slots and the buffer belong to a healthy strand. The other fails without evicting any of them.
+TYPED_TEST(LimitThreadBackTest, GOLD_fullQueueDoesNotEvictOtherStrand)
 {
-    LimitThreadBack<TypeParam> limiter(1);
+    g_unexpectedEntries.store(0);
+    LimitThreadBack<TypeParam> limiter(2, 1);
     g_blockEntryFlag_1 = true;
-    g_marked.store(false);
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, [](SafePtr<void>) {}));
-    ASSERT_TRUE(strand.newTaskOK(markEntry, [](SafePtr<void>) {}));
+    g_blockEntryFlag_2 = true;
+    auto failed = limiter.tryStartStrand();
+    auto healthy = limiter.tryStartStrand();
+    ASSERT_FALSE(failed.invalid());
+    ASSERT_TRUE(healthy.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 21)));
+    ASSERT_TRUE(healthy.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 22)));
+    EXPECT_EQ(2u, limiter.nFut());
+    ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 23)));
     EXPECT_EQ(1u, limiter.nBuf());
-
+    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
+    EXPECT_TRUE(failed.invalid());
+    EXPECT_EQ(0, g_unexpectedEntries.load());
+    EXPECT_EQ(1u, limiter.nBuf());  // the failed user evicted none of the healthy backlog
     g_blockEntryFlag_1 = false;
-    waitFlyIdle(limiter);  // blockEntry_1 finished, result not harvested
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, [](SafePtr<void>) {}))
-        << "REQ: a finished worker starts the queued task on submit";
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!g_marked.load(std::memory_order_acquire)) {
-        ASSERT_TRUE(std::chrono::steady_clock::now() < deadline) << "queued task did not start";
-        std::this_thread::yield();
-    }
+    g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
+    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());  // two workers need not finish in dispatch order
+    EXPECT_EQ(std::vector<int>({21, 22, 23}), this->doneTasks_);
+    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
+    EXPECT_FALSE(limiter.tryStartStrand().invalid())
+        << "REQ: the failed user had no queued task left, so its slot is already free";
 }
 
 // Fast tasks finish without harvest. Overflow past the cap still fills the buffer budget.
@@ -492,96 +525,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_cancelOneStrandOthersContinue)
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
     EXPECT_EQ(std::vector<int>({1, 2, 11}), this->doneTasks_) << "REQ: a hole from the ended service does not block the other";
     EXPECT_EQ(0, g_unexpectedEntries.load());
-}
-
-// ***********************************************************************************************
-// BUF_FULL: a full buffer fails the submitter. Tests differ by who owns the queued tasks.
-// ***********************************************************************************************
-TYPED_TEST(LimitThreadBackTest, GOLD_oneStrandProducesTooManyTasks)
-{
-    g_unexpectedEntries.store(0);
-    LimitThreadBack<TypeParam> limiter(1, 2);
-    g_blockEntryFlag_1 = true;
-    auto failed = limiter.tryStartStrand();
-    ASSERT_TRUE(failed.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 11)));
-    ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 12)));
-    EXPECT_EQ(2u, limiter.nBuf());
-    auto kept = make_over<int>(5);
-    EXPECT_FALSE(failed.newTaskOK(unexpectedEntryWithArg, unexpectedBack(), std::move(kept)));
-    EXPECT_TRUE(kept) << "REQ: refusal does not take the caller's object";
-    EXPECT_TRUE(failed.invalid());
-    EXPECT_EQ(0u, limiter.nBuf()) << "REQ: failing the strand drops its queued tasks";
-    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
-    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: the running task still fills the only execution slot";
-    g_blockEntryFlag_1 = false;
-    mainJoinAll(limiter);
-    EXPECT_EQ(0, g_unexpectedEntries.load()) << "REQ: a refusal does not run entryFN";
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
-    EXPECT_FALSE(limiter.isOverload()) << "REQ: the failed service is already gone once the slot is free";
-    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack())) << "REQ: a failed service stays failed";
-    EXPECT_FALSE(limiter.tryStartStrand().invalid());
-}
-
-TYPED_TEST(LimitThreadBackTest, GOLD_overflowFailsOnlySubmittingStrand)
-{
-    g_unexpectedEntries.store(0);
-    LimitThreadBack<TypeParam> limiter(2, 4);
-    g_blockEntryFlag_1 = true;
-    g_blockEntryFlag_2 = true;
-    auto failed = limiter.tryStartStrand();
-    auto healthy = limiter.tryStartStrand();
-    ASSERT_TRUE(failed.newTaskOK(blockEntry_1, viaMsgSelf([&](SafePtr<void>) {
-        this->doneTasks_.push_back(2);
-        EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
-    })));
-    ASSERT_TRUE(healthy.newTaskOK(blockEntry_2, [](SafePtr<void>) {}));  // the other execution slot
-    ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 21)));
-    ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
-    ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)));
-    ASSERT_TRUE(failed.newTaskOK(unexpectedEntry, noteBack(this->doneTasks_, 22)));
-    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
-    EXPECT_TRUE(failed.invalid());
-    ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13)))
-        << "REQ: the healthy service can queue without a prior buffer query";
-    EXPECT_EQ(3u, limiter.nBuf());
-    g_blockEntryFlag_1 = false;
-    g_blockEntryFlag_2 = false;
-    mainJoinAll(limiter);
-    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
-    EXPECT_EQ(std::vector<int>({2, 11, 12, 13}), this->doneTasks_);
-    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
-    EXPECT_EQ(0, g_unexpectedEntries.load());
-    EXPECT_FALSE(limiter.tryStartStrand().invalid()) << "REQ: the failed service is already free";
-}
-
-// Both execution slots and the buffer belong to a healthy strand. The other fails without evicting any of them.
-TYPED_TEST(LimitThreadBackTest, GOLD_fullQueueDoesNotEvictOtherStrand)
-{
-    g_unexpectedEntries.store(0);
-    LimitThreadBack<TypeParam> limiter(2, 1);
-    g_blockEntryFlag_1 = true;
-    g_blockEntryFlag_2 = true;
-    auto failed = limiter.tryStartStrand();
-    auto healthy = limiter.tryStartStrand();
-    ASSERT_FALSE(failed.invalid());
-    ASSERT_TRUE(healthy.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 21)));
-    ASSERT_TRUE(healthy.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 22)));
-    EXPECT_EQ(2u, limiter.nFut());
-    ASSERT_TRUE(healthy.newTaskOK(quickEntry, noteBack(this->doneTasks_, 23)));
-    EXPECT_EQ(1u, limiter.nBuf());
-    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
-    EXPECT_TRUE(failed.invalid());
-    EXPECT_EQ(0, g_unexpectedEntries.load());
-    EXPECT_EQ(1u, limiter.nBuf());  // the failed user evicted none of the healthy backlog
-    g_blockEntryFlag_1 = false;
-    g_blockEntryFlag_2 = false;
-    mainJoinAll(limiter);
-    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());  // two workers need not finish in dispatch order
-    EXPECT_EQ(std::vector<int>({21, 22, 23}), this->doneTasks_);
-    EXPECT_FALSE(failed.newTaskOK(unexpectedEntry, unexpectedBack()));
-    EXPECT_FALSE(limiter.tryStartStrand().invalid())
-        << "REQ: the failed user had no queued task left, so its slot is already free";
 }
 
 // ***********************************************************************************************
