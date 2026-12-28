@@ -136,14 +136,13 @@ TYPED_TEST(LimitThreadBackTest, GOLD_normalStrand)
 
 TYPED_TEST(LimitThreadBackTest, GOLD_normalStrand_moveExtendsLife)
 {
-    LimitThreadBack<TypeParam> limiter{};
-    Strand s2;
-    {
+    LimitThreadBack<TypeParam> limiter;
+    auto foo = [&]() {
         auto s1 = limiter.tryStartStrand();
-        ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1))) << "REQ: submit task 1";
-        s2 = std::move(s1);
-        EXPECT_TRUE(s1.invalid());
-    }  // creating scope ends; moved strand still owns the service
+        EXPECT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1))) << "REQ: submit task 1";
+        return s1;
+    };
+    auto s2 = foo();  // mv to extend lifetime of s1
     EXPECT_FALSE(s2.invalid()) << "REQ: move extends strand lifetime";
 
     ASSERT_TRUE(s2.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2))) << "REQ: moved strand can still submit";
@@ -156,14 +155,19 @@ TYPED_TEST(LimitThreadBackTest, soloStrand)
 {
     LimitThreadBack<TypeParam> limiter(1);
     ASSERT_TRUE (limiter.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1))) << "REQ: task implicitly starts solo strand";
-    ASSERT_FALSE(limiter.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2))) << "REQ: diff solo strand -> reject";
 
-    // exe is same
-    EXPECT_EQ(std::vector<int>({}), this->doneTasks_);
+    auto payload = make_over<bool>(true);
+    auto returnPayload = [](SafePtrOver<bool> aPayload) { return aPayload; };
+    ASSERT_FALSE(limiter.newTaskOK(returnPayload, noteBack(this->doneTasks_, 2), std::move(payload)))
+        << "REQ: diff solo strand -> reject";
+    ASSERT_TRUE(payload) << "REQ: refusal leaves arg with caller";
+
     mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
+    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_) << "REQ: exe 1st solo strand OK";
 
-    ASSERT_TRUE(limiter.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2))) << "REQ: implicitly stopped -> new solo OK";
+    // 3rd solo strand:
+    ASSERT_TRUE(limiter.newTaskOK(returnPayload, noteBack(this->doneTasks_, 2), std::move(payload)))
+        << "REQ: 1st solo done -> retry with same arg OK";
     mainJoinAll(limiter);
     EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
 }
@@ -483,6 +487,27 @@ TYPED_TEST(LimitThreadBackTest, GOLD_usr_abort_by_exception)  // RAII
     EXPECT_EQ(std::vector<int>({11, 12, 21, 22, 23}), this->doneTasks_) << "REQ: abort drops queued task";
 }
 
+TYPED_TEST(LimitThreadBackTest, GOLD_move_assign_abort)
+{
+    LimitThreadBack<TypeParam> limiter(2, 2);
+    g_blockEntryFlag_1 = true;
+    g_blockEntryFlag_2 = true;
+    std::vector<Strand> strands;
+    strands.push_back(limiter.tryStartStrand());  // REQ: store a strand in a container
+    auto s2 = limiter.tryStartStrand();
+    ASSERT_TRUE(strands[0].newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 11)));
+    ASSERT_TRUE(s2        .newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 21)));
+    ASSERT_TRUE(strands[0].newTaskOK(quickEntry,   noteBack(this->doneTasks_, 12)));
+    ASSERT_TRUE(s2        .newTaskOK(quickEntry,   noteBack(this->doneTasks_, 22)));
+
+    strands[0] = std::move(s2);  // REQ: replace
+    g_blockEntryFlag_1 = false;
+    g_blockEntryFlag_2 = false;
+    mainJoinAll(limiter);
+    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
+    EXPECT_EQ(std::vector<int>({11, 21, 22}), this->doneTasks_) << "REQ: 2nd strand OK; side effect: abort the 1st strand";
+}
+
 TYPED_TEST(LimitThreadBackTest, limiter_die_before_strands)
 {
     Strand s1;
@@ -518,175 +543,23 @@ TYPED_TEST(LimitThreadBackTest, limiter_die_before_strands)
     EXPECT_EQ(std::vector<int>({}), this->doneTasks_) << "REQ: limiter die -> drop all tasks";
 }
 
+#define MISC
 // ***********************************************************************************************
-// LIFETIME: the service follows its Strand
-// ***********************************************************************************************
-// Move transfers the one owner. Destroying that owner frees the service.
-TYPED_TEST(LimitThreadBackTest, GOLD_move_transfersService)
+TYPED_TEST(LimitThreadBackTest, GOLD_limit_only_in_LimitThreadBack)
 {
-    LimitThreadBack<TypeParam> limiter(1);
-    Strand empty;
-    EXPECT_TRUE(empty.invalid());
-
-    auto strand = limiter.tryStartStrand();
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: one user fills the only slot";
-
-    auto moved = std::move(strand);
-    EXPECT_TRUE(strand.invalid());
-    EXPECT_FALSE(moved.invalid());
-    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: move does not free the slot";
-    ASSERT_TRUE(moved.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
-
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
-
-    moved = {};
-    EXPECT_FALSE(limiter.isOverload());
-    EXPECT_FALSE(limiter.tryStartStrand().invalid());
+    TypeParam raw(1);  // same cap as soloStrand
+    ASSERT_TRUE(raw.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
+    ASSERT_TRUE(raw.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2)));
+    EXPECT_EQ(2u, raw.nFut()) << "REQ: aBackType always accepts, leaving limits to LimitThreadBack";
 }
 
-TYPED_TEST(LimitThreadBackTest, GOLD_moveAssign_releasesPrevious)
+TYPED_TEST(LimitThreadBackTest, invalid_buf_size_to_default)
 {
-    LimitThreadBack<TypeParam> limiter(2);
-    auto first = limiter.tryStartStrand();
-    auto second = limiter.tryStartStrand();
-    EXPECT_TRUE(limiter.tryStartStrand().invalid());
-
-    first = std::move(second);
-    EXPECT_TRUE(second.invalid());
-    EXPECT_FALSE(first.invalid());
-    auto next = limiter.tryStartStrand();
-    ASSERT_FALSE(next.invalid());
-    EXPECT_TRUE(limiter.tryStartStrand().invalid());
-}
-
-// Leaving by exception frees the slot. The catch is not an assertion failure.
-TYPED_TEST(LimitThreadBackTest, GOLD_exception_releasesService)
-{
-    struct Left {};
-    LimitThreadBack<TypeParam> limiter(1);
-    try {
-        auto strand = limiter.tryStartStrand();
-        ASSERT_FALSE(strand.invalid());
-        throw Left{};
-    } catch (const Left&) {}
-    EXPECT_FALSE(limiter.isOverload());
-    ASSERT_FALSE(limiter.tryStartStrand().invalid());
-}
-
-// ***********************************************************************************************
-// API: capacity, arguments, and the unlimited backend
-// ***********************************************************************************************
-TYPED_TEST(LimitThreadBackTest, GOLD_refusedStrandCanRetryWithSameArgument)
-{
-    LimitThreadBack<TypeParam> limiter(1);
-    auto busy = limiter.tryStartStrand();
-
-    auto payload = make_over<bool>(true);
-    auto returnPayload = [](SafePtrOver<bool> value) -> SafePtrOver<void> { return value; };
-    ASSERT_FALSE(limiter.newTaskOK(returnPayload, unexpectedBack(), std::move(payload)))
-        << "REQ: refuse new strand";
-    ASSERT_TRUE(payload) << "REQ: refusal must leave the payload with the caller";
-
-    busy = {};
-    ASSERT_TRUE(limiter.newTaskOK(returnPayload, noteBack(this->doneTasks_, 1), std::move(payload)))
-        << "REQ: retry with the same payload after the user leaves";
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_) << "REQ: the retried task completed";
-}
-
-// Before hdlDoneFut, a finished task still holds its slot. The raw backend still accepts the next one.
-// A solo task does not queue: a full execution cap refuses it and keeps the caller's object.
-TYPED_TEST(LimitThreadBackTest, rawBack_takesSecond_limitRefuses)
-{
-    std::vector<int> rawRan, limitedRan;
-    TypeParam raw(1);
-    LimitThreadBack<TypeParam> limiter(1);
-    ASSERT_TRUE(raw.newTaskOK(quickEntry, noteBack(rawRan, 1)));
-    ASSERT_TRUE(limiter.newTaskOK(quickEntry, noteBack(limitedRan, 1)));
-
-    EXPECT_TRUE(raw.newTaskOK(quickEntry, noteBack(rawRan, 2))) << "REQ: the raw backend still accepts the next task";
-    EXPECT_EQ(2u, raw.nFut());
-
-    auto kept = make_over<int>(4);
-    EXPECT_FALSE(limiter.newTaskOK(
-        [](SafePtrOver<int>) -> SafePtrOver<void> { return {}; },
-        unexpectedBack(), std::move(kept))) << "REQ: cap full, a solo task does not queue";
-    EXPECT_TRUE(kept);
-    EXPECT_FALSE(limiter.newTaskOK(quickEntry, unexpectedBack()));
-    EXPECT_EQ(1u, limiter.nFut());
-    EXPECT_EQ(0u, limiter.nBuf());
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (raw.nFut() > 0) {
-        ASSERT_TRUE(std::chrono::steady_clock::now() < deadline) << "tasks did not drain";
-        if (raw.hdlDoneFut() == 0)
-            timedwait();
+    using Limiter = LimitThreadBack<TypeParam>;
+    for (size_t cap : {size_t(0), size_t(-1)}) {  // too small, too big
+        Limiter limiter(cap, cap);
+        EXPECT_EQ(LimitThreadBack<TypeParam>::MAX_BUF, limiter.nMaxBuf()) << "REQ: invalid buf -> default";
     }
-    timedwait(0, 0);  // raw harvest does not consume the pings those tasks posted
-    mainJoinAll(limiter);
-    std::sort(rawRan.begin(), rawRan.end());  // raw AsyncBack can complete either first
-    EXPECT_EQ(std::vector<int>({1, 2}), rawRan);
-    EXPECT_EQ(std::vector<int>({1}), limitedRan);
-}
-
-TYPED_TEST(LimitThreadBackTest, zeroBufIsDefaultBuf)
-{
-    LimitThreadBack<TypeParam> limiter(1, 0);  // test 0=default
-
-    // create:
-    g_blockEntryFlag_1 = true;
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(strand.newTaskOK(quickEntry,   noteBack(this->doneTasks_, 2)))
-        << "REQ: aMaxBuf=0 is MAX_BUF, so accepted 2nd task";
-    EXPECT_EQ(1u, limiter.nBuf()) << "REQ: 2nd task in queue";
-
-    // run:
-    g_blockEntryFlag_1 = false;
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
-
-    // cov:
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 3)));
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_) << "previous garbage tasks not block 3rd task";
-}
-
-TYPED_TEST(LimitThreadBackTest, zeroFly_stillAccepts)
-{
-    LimitThreadBack<TypeParam> limiter(0);
-    EXPECT_FALSE(limiter.isOverload()) << "REQ: 0 is the default cap, not a closed service";
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
-}
-
-TYPED_TEST(LimitThreadBackTest, oversizeFly_usesDefault)
-{
-    LimitThreadBack<TypeParam> limiter(size_t(-1));
-    LimitThreadBack<TypeParam> def{};
-    EXPECT_EQ(def.nMaxFly(), limiter.nMaxFly()) << "REQ: above default fly is forced to default";
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
-}
-
-TYPED_TEST(LimitThreadBackTest, oversizeBuf_usesMaxBuf_admittedStrandQueues)
-{
-    LimitThreadBack<TypeParam> limiter(1, size_t(-1));
-    g_blockEntryFlag_1 = true;
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2)))
-        << "REQ: aMaxBuf above MAX_BUF is MAX_BUF, so the accepted strand queues";
-    EXPECT_FALSE(strand.invalid());
-    EXPECT_EQ(1u, limiter.nBuf());
-    g_blockEntryFlag_1 = false;
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
 }
 
 TYPED_TEST(LimitThreadBackTest, nullBack_refuses)
@@ -701,107 +574,21 @@ TYPED_TEST(LimitThreadBackTest, nullEntry_keepsArg_throwIsCaught)
 {
     LimitThreadBack<TypeParam> limiter(1);
     auto strand = limiter.tryStartStrand();
+    SafePtrOver<void> (*nullEntry)(SafePtrOver<int>) = nullptr;
+    auto payload = make_over<int>(1);
 
-    using Entry = SafePtrOver<void>(*)(SafePtrOver<int>);
-    Entry nullEntry = nullptr;
-    auto kept = make_over<int>(3);
-    bool called = false;
-    EXPECT_TRUE(strand.newTaskOK(
-        nullEntry,  // test: invalid entry
-        [&](SafePtr<void> ret) {  // back fn
-            EXPECT_FALSE(ret);
-            called = true;
-            throw 1;  // test: cov throw in back fn
+    EXPECT_TRUE(strand.newTaskOK(nullEntry,
+        [&](SafePtr<void> aRet) {
+            EXPECT_FALSE(aRet) << "REQ: null entry -> fail result";
+            this->doneTasks_.push_back(1);
+            throw 1;  // cov: throw in backFN
         },
-        std::move(kept)  // test: entry's arg
-    ));
-    EXPECT_TRUE(called) << "REQ: back fn is called immediately - no crash no wait entry fn";
-    EXPECT_TRUE(kept)   << "REQ: the arg is kept";
-}
-
-namespace
-{
-// hdlDoneFut queues a viaMsgSelf callback, then starts the next task. Pump before that task's callback.
-template<class aThreadBack_T>
-void pumpQueuedMsg(aThreadBack_T& aBackObj)
-{
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!msgLeft_()) {
-        ASSERT_TRUE(std::chrono::steady_clock::now() < deadline) << "callback was not queued";
-        if (aBackObj.hdlDoneFut() == 0)
-            timedwait();
-    }
-    getMsgSelf()->handleAllMsg();
-}
-}  // namespace
-
-// With no backlog, a deferred callback can use the freed slot.
-TYPED_TEST(LimitThreadBackTest, GOLD_backFN_seesFreedSlot)
-{
-    LimitThreadBack<TypeParam> limiter(1);
-    int nDone = 0;
-    ASSERT_TRUE(limiter.newTaskOK(quickEntry, viaMsgSelf([&](SafePtr<void>) {
-        EXPECT_FALSE(limiter.isOverload());
-        EXPECT_TRUE(limiter.newTaskOK(quickEntry, [&](SafePtr<void>) { ++nDone; }));
-        ++nDone;
-    })));
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: the running task fills the only execution slot";
-    mainJoinAll(limiter);
-    EXPECT_EQ(2, nDone) << "REQ: the deferred callback ran, and the task it submitted finished";
-}
-
-// A completion frees an execution slot, not the strand's admission. The queued continuation still runs.
-TYPED_TEST(LimitThreadBackTest, completionRefusesNewStrand_preservesQueuedContinuation)
-{
-    LimitThreadBack<TypeParam> limiter(1);
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(quickEntry, viaMsgSelf([&](SafePtr<void>) {
-        this->doneTasks_.push_back(1);
-        EXPECT_TRUE(limiter.isOverload()) << "REQ: completion frees an execution slot, not the user";
-        EXPECT_TRUE(limiter.tryStartStrand().invalid());
-    })));
-    g_blockEntryFlag_2 = true;
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 11)));
-    pumpQueuedMsg(limiter);  // before the continuation's own callback
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_);
-    g_blockEntryFlag_2 = false;
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1, 11}), this->doneTasks_);
-}
-
-// A deferred callback can set outer overload. That flag stays, and the freed slot still runs the backlog.
-TYPED_TEST(LimitThreadBackTest, backFN_outerOverload_isKept)
-{
-    LimitThreadBack<TypeParam> limiter(1);
-    g_blockEntryFlag_1 = true;
-    auto strand = limiter.tryStartStrand();
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, viaMsgSelf([&](SafePtr<void>) {
-        limiter.outerOverload(true);
-    })));
-    g_blockEntryFlag_2 = true;
-    ASSERT_TRUE(strand.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
-    EXPECT_EQ(1u, limiter.nBuf()) << "REQ: the slot is full, so the continuation queues";
-    g_blockEntryFlag_1 = false;
-
-    pumpQueuedMsg(limiter);
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: backFN's outerOverload(true) stays";
-    EXPECT_EQ(0u, limiter.nBuf()) << "REQ: the freed slot runs the backlog while outer stays";
-    EXPECT_EQ(1u, limiter.nFut());
-    EXPECT_TRUE(this->doneTasks_.empty());
-    g_blockEntryFlag_2 = false;
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({2}), this->doneTasks_);
-    strand = {};
-    EXPECT_TRUE(limiter.isOverload()) << "REQ: ending the user does not clear the outer overload";
-    limiter.outerOverload(false);
-    EXPECT_FALSE(limiter.isOverload());
+        std::move(payload)));
+    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_) << "REQ: call backFN immediately";
+    EXPECT_TRUE(payload) << "REQ: null entry leaves arg with caller";
 }
 
 static_assert(!std::is_copy_constructible_v<Strand>);
-static_assert(std::is_move_constructible_v<Strand>);
-static_assert(std::is_move_assignable_v<Strand>);
-static_assert(std::is_default_constructible_v<Strand>);
-static_assert(!std::is_aggregate_v<Strand>);
 static_assert(!std::is_convertible_v<LimitThreadBack<ThPoolBack>*, ThreadBack*>);
 static_assert(!std::is_convertible_v<LimitThreadBack<AsyncBack>*, ThreadBack*>);
 

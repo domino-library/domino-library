@@ -66,6 +66,7 @@ public:
     using aBackType::nFly;                       // not finished yet; not from backFN
     using aBackType::nMaxFly;                    // fly cap, after aBackType clamp
     [[nodiscard]] size_t nBuf() const noexcept;  // buf tasks
+    [[nodiscard]] size_t nMaxBuf() const noexcept { return maxBuf_; }
 
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
 
