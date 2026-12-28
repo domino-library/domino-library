@@ -134,6 +134,24 @@ TYPED_TEST(LimitThreadBackTest, GOLD_normalStrand)
     EXPECT_TRUE(strand.invalid()) << "REQ: explicitly end strand";
 }
 
+TYPED_TEST(LimitThreadBackTest, GOLD_normalStrand_moveExtendsLife)
+{
+    LimitThreadBack<TypeParam> limiter{};
+    Strand s2;
+    {
+        auto s1 = limiter.tryStartStrand();
+        ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1))) << "REQ: submit task 1";
+        s2 = std::move(s1);
+        EXPECT_TRUE(s1.invalid());
+    }  // creating scope ends; moved strand still owns the service
+    EXPECT_FALSE(s2.invalid()) << "REQ: move extends strand lifetime";
+
+    ASSERT_TRUE(s2.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2))) << "REQ: moved strand can still submit";
+    mainJoinAll(limiter);
+    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
+    EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_) << "REQ: tasks done";
+}
+
 TYPED_TEST(LimitThreadBackTest, soloStrand)
 {
     LimitThreadBack<TypeParam> limiter(1);
@@ -400,76 +418,104 @@ TYPED_TEST(LimitThreadBackTest, forbid_unlimited_tasks)  // hidden buf full
     EXPECT_EQ(std::vector<int>({1, 2, 3}), this->doneTasks_) << "REQ: rejected task does not run";
 }
 
+#define USR_ABORT
 // ***********************************************************************************************
-// END_ABORT: ending a service drops only its own queue
-// ***********************************************************************************************
-namespace
+TYPED_TEST(LimitThreadBackTest, GOLD_usr_abrot)
 {
-struct LifeCounter {
-    std::atomic<int>& n_;
-    explicit LifeCounter(std::atomic<int>& aN) : n_(aN) { ++n_; }
-    ~LifeCounter() { --n_; }
-};
-}  // namespace
-
-TYPED_TEST(LimitThreadBackTest, GOLD_cancelStrandDropsOwnQueue)
-{
-    std::atomic<int> alive{0};
-    LimitThreadBack<TypeParam> limiter(2);
+    LimitThreadBack<TypeParam> limiter(2, 2);
     g_blockEntryFlag_1 = true;
     g_blockEntryFlag_2 = true;
-    auto stay = limiter.tryStartStrand();
-    auto leave = limiter.tryStartStrand();
-    ASSERT_TRUE(stay.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(leave.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
-    auto held = make_over<LifeCounter>(alive);
-    ASSERT_TRUE(held);
-    ASSERT_TRUE(leave.newTaskOK([](SafePtrOver<LifeCounter> p) {
-        ++p->n_;  // detect a worker entry even if its callback is suppressed
-        return quickEntry();
-    }, noteBack(this->doneTasks_, 21), std::move(held)));
-    EXPECT_FALSE(held);
-    ASSERT_TRUE(stay.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
-    ASSERT_TRUE(leave.newTaskOK(quickEntry, noteBack(this->doneTasks_, 22)));
-    EXPECT_EQ(3u, limiter.nBuf());
+    auto s1 = limiter.tryStartStrand();
+    auto s2 = limiter.tryStartStrand();
+    ASSERT_TRUE(s1.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 11)));
+    ASSERT_TRUE(s2.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 21)));
+    ASSERT_TRUE(s1.newTaskOK(quickEntry,   noteBack(this->doneTasks_, 12)));
+    ASSERT_TRUE(s2.newTaskOK(quickEntry,   noteBack(this->doneTasks_, 22)));
+    EXPECT_EQ(2u, limiter.nBuf()) << "REQ: buf full";
 
-    leave = {};
-    EXPECT_TRUE(leave.invalid());
-    EXPECT_EQ(0, alive.load()) << "REQ: leaving releases owned arguments immediately";
-    EXPECT_FALSE(leave.newTaskOK(quickEntry, unexpectedBack())) << "REQ: an ended service rejects a new task";
-    ASSERT_TRUE(stay.newTaskOK(quickEntry, noteBack(this->doneTasks_, 12)))
-        << "REQ: abort frees that buffer so the other service can queue";
-    EXPECT_EQ(2u, limiter.nBuf()) << "REQ: the other service's queued task stays";
-    EXPECT_TRUE(limiter.tryStartStrand().invalid()) << "REQ: a new service waits until an execution slot is free";
+    s1 = {};
+    ASSERT_TRUE(s1.invalid()) << "REQ: abort -> invalid strand";
+    ASSERT_FALSE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 13))) << "REQ: aborted -> not accept new task";
+    ASSERT_TRUE (s2.newTaskOK(quickEntry, noteBack(this->doneTasks_, 23))) << "REQ: abort & garbage tasks not block other strand";
+
     g_blockEntryFlag_1 = false;
     g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
-    EXPECT_EQ(std::vector<int>({1, 2, 11, 12}), this->doneTasks_) << "REQ: only the ended service's queued tasks do not run";
-    EXPECT_EQ(0, alive.load());
-    EXPECT_FALSE(limiter.tryStartStrand().invalid());
+    EXPECT_EQ(std::vector<int>({11, 21, 22, 23}), this->doneTasks_) << "REQ: not exe queued task of aborted strand";
 }
 
-// The buffer still has room, so nothing scans it. The ended task stays as a hole in front of the other.
-TYPED_TEST(LimitThreadBackTest, GOLD_cancelOneStrandOthersContinue)
+TYPED_TEST(LimitThreadBackTest, GOLD_usr_abort_by_exception)  // RAII
 {
+    struct Left {};
     LimitThreadBack<TypeParam> limiter(2);
-    g_blockEntryFlag_1 = true;
-    g_blockEntryFlag_2 = true;
-    auto stay = limiter.tryStartStrand();
-    auto leave = limiter.tryStartStrand();
-    ASSERT_TRUE(stay.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
-    ASSERT_TRUE(leave.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 2)));
-    ASSERT_TRUE(leave.newTaskOK(quickEntry, noteBack(this->doneTasks_, 21)));
-    ASSERT_TRUE(stay.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
-    EXPECT_EQ(2u, limiter.nBuf());
+    auto s2 = limiter.tryStartStrand();
+    try {
+        auto s1 = limiter.tryStartStrand();
+        ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
+        waitFlyIdle(limiter);  // REQ task 11: finish, not harvested
+        EXPECT_EQ(1u, limiter.nFut());
+        EXPECT_EQ(std::vector<int>({}), this->doneTasks_);
 
-    leave = {};
+        g_blockEntryFlag_1 = true;
+        g_blockEntryFlag_2 = true;
+        ASSERT_TRUE(s1.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 12)));  // task 12: running
+        ASSERT_TRUE(s2.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 21)));
+        ASSERT_TRUE(s1.newTaskOK(quickEntry,   noteBack(this->doneTasks_, 13)));  // task 13: queued
+        ASSERT_TRUE(s2.newTaskOK(quickEntry,   noteBack(this->doneTasks_, 22)));
+        throw Left{};  // REQ: abort s1
+    } catch (const Left&) {}
+
+    ASSERT_TRUE (s2.newTaskOK(quickEntry, noteBack(this->doneTasks_, 23))) << "REQ: abort not block other strand";
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (this->doneTasks_.empty()) {
+        ASSERT_TRUE(std::chrono::steady_clock::now() < deadline);
+        if (limiter.hdlDoneFut() == 0)
+            timedwait();
+    }
+    EXPECT_EQ(std::vector<int>({11}), this->doneTasks_) << "REQ: abort does not drop unharvested task";
+
     g_blockEntryFlag_1 = false;
     g_blockEntryFlag_2 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
-    EXPECT_EQ(std::vector<int>({1, 2, 11}), this->doneTasks_) << "REQ: a hole from the ended service does not block the other";
+    EXPECT_EQ(std::vector<int>({11, 12, 21, 22, 23}), this->doneTasks_) << "REQ: abort drops queued task";
+}
+
+TYPED_TEST(LimitThreadBackTest, limiter_die_before_strands)
+{
+    Strand s1;
+    Strand s2;
+    {
+        LimitThreadBack<TypeParam> limiter(2);
+        s1 = limiter.tryStartStrand();
+        s2 = limiter.tryStartStrand();
+        ASSERT_TRUE(s1.newTaskOK(quickEntry, noteBack(this->doneTasks_, 11)));
+        ASSERT_TRUE(s2.newTaskOK(quickEntry, noteBack(this->doneTasks_, 21)));
+        waitFlyIdle(limiter);  // finish, not harvested
+        EXPECT_EQ(2u, limiter.nFut());
+        EXPECT_EQ(std::vector<int>({}), this->doneTasks_);
+
+        g_blockEntryFlag_1 = true;
+        g_blockEntryFlag_2 = true;
+        ASSERT_TRUE(s1.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 12)));  // running
+        ASSERT_TRUE(s2.newTaskOK(blockEntry_2, noteBack(this->doneTasks_, 22)));
+        ASSERT_TRUE(s1.newTaskOK(quickEntry,   noteBack(this->doneTasks_, 13)));  // queued
+        ASSERT_TRUE(s2.newTaskOK(quickEntry,   noteBack(this->doneTasks_, 23)));
+
+        // otherwise will block ~LimitThreadBack
+        g_blockEntryFlag_1 = false;
+        g_blockEntryFlag_2 = false;
+        }  // REQ: limiter die before strands
+
+    EXPECT_TRUE(s1.invalid()) << "REQ: limiter die -> invalidate all strands";
+    EXPECT_TRUE(s2.invalid());
+    EXPECT_FALSE(s1.newTaskOK(quickEntry, unexpectedBack())) << "REQ: can't accept new task";
+    EXPECT_FALSE(s2.newTaskOK(quickEntry, unexpectedBack()));
+
+    timedwait(0, 0);  // destructor joined the worker, which may already have pinged
+    EXPECT_EQ(std::vector<int>({}), this->doneTasks_) << "REQ: limiter die -> drop all tasks";
 }
 
 // ***********************************************************************************************
@@ -526,27 +572,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_exception_releasesService)
     } catch (const Left&) {}
     EXPECT_FALSE(limiter.isOverload());
     ASSERT_FALSE(limiter.tryStartStrand().invalid());
-}
-
-// The limiter may die first. Queued work is dropped. The surviving strand refuses, then dies quietly.
-TYPED_TEST(LimitThreadBackTest, GOLD_limiterDiesFirst_strandRefuses)
-{
-    Strand strand;
-    {
-        LimitThreadBack<TypeParam> limiter(1);
-        g_blockEntryFlag_1 = true;
-        strand = limiter.tryStartStrand();
-        EXPECT_TRUE(limiter.tryStartStrand().invalid());
-        ASSERT_TRUE(strand.newTaskOK(blockEntry_1, noteBack(this->doneTasks_, 1)));
-        ASSERT_TRUE(strand.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2)));
-        EXPECT_EQ(1u, limiter.nBuf());
-        g_blockEntryFlag_1 = false;
-    }
-    timedwait(0, 0);  // destructor joined the worker, which may already have pinged
-    EXPECT_TRUE(strand.invalid());
-    EXPECT_EQ(std::vector<int>({}), this->doneTasks_) << "REQ: queued task does not run";
-    EXPECT_FALSE(strand.newTaskOK(quickEntry, unexpectedBack()));
-    strand = {};
 }
 
 // ***********************************************************************************************

@@ -554,7 +554,7 @@ INSTANTIATE_TYPED_TEST_SUITE_P(PARA, DominoTest, AnyDom);
 
 #define PERF_MEM
 // ***********************************************************************************************
-TEST(DominoMemTest, GOLD_perf_mem)  // can pass bybuild/make -j run > /tmp/ut.log
+TEST(DominoMemTest, GOLD_perf_mem)  // can pass by build/make -j run > build/ut.log
 {
 #if !defined(IN_SPECIAL_UT) || defined(SMART_LOG)
     GTEST_SKIP() << "env-sensitive benchmark; SmartLog keeps TRC in memory, so RSS is not Domino alone";
