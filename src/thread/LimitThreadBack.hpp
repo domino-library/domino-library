@@ -15,6 +15,7 @@
 //       . overload can be external (cpu/mem/network/disk/..), internal (thread/strand/..), or mixed
 //     . usr can end/abort an accepted strand
 //     * on ThreadBack/time-cost only: real painpoint, most & common
+//     * max all SW qualities eg: refactorable, extensible, maintainable, readable, low coupling & high cohesion
 //   . usr cost:
 //     . 0-cost-overhead:
 //       . aBackType always accepts, leaving all limits/overloads to LimitThreadBack
@@ -22,13 +23,16 @@
 //     . max perf
 //     . min mem
 //   * usr duty:
+//     . serialize some tasks in 1 strand if needed, so LimitThreadBack can focus on limit
 //     . must not reenter (eg via CB/EntryFN/BackFN/..; avoid by MsgSelf/simplify/focus/..)
+//   * max usr-value/usr-cost
 //
 // - how:
 //   . eg: LimitThreadBack<ThPoolBack> / LimitThreadBack<AsyncBack>
 //     . LimitThreadBack focuses on limit, ThPoolBack/AsyncBack focus on unlimit
 //   . main thread only
 //   . class Strand: lifetime
+//   . if can tolerate failed strand, larger aMaxFly -> more resrc efficiency
 // ***********************************************************************************************
 #pragma once
 
@@ -48,7 +52,7 @@ class LimitThreadBack : private aBackType, private Strand::Host
 {
 public:
     // - aMaxFly: fly cap, also aBackType's nMaxFly. 0 or above aBackType default -> that default
-    //   . at most aMaxFly services. A full cap also rejects a new service
+    //   . at most aMaxFly normal strands. A full cap also rejects a new service
     // - aMaxBuf: queued tasks. 0 or > MAX_BUF -> MAX_BUF
     //   . suggest aMaxFly * avg-task-per-strand: less waste with more strands
     LimitThreadBack();
@@ -148,8 +152,9 @@ void LimitThreadBack<aBackType>::fillFromBuf_() noexcept
 template<class aBackType>
 size_t LimitThreadBack<aBackType>::hdlDoneFut(UniLog& oneLog) noexcept
 {
+    fillFromBuf_();  // opt: do not wait for backFN
     const size_t n = aBackType::hdlDoneFut(oneLog);
-    fillFromBuf_();
+    fillFromBuf_();  // opt
     return n;
 }
 

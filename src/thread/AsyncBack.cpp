@@ -58,6 +58,7 @@ size_t AsyncBack::hdlDoneFut(UniLog& oneLog) noexcept
             if (i + 1 < fut_backFN_S_.size())
                 fut_backFN_S_[i] = std::move(fut_backFN_S_.back());
             fut_backFN_S_.pop_back();
+            mt_nDoneFut_.fetch_sub(1, memory_order_acq_rel);  // before backFN, else nFly() underflows in it
             ++nHandledFut;
 
             SafePtrOver<void> ret;
@@ -71,7 +72,6 @@ size_t AsyncBack::hdlDoneFut(UniLog& oneLog) noexcept
             ++i;
     }  // 1 loop, simple & safe
 
-    mt_nDoneFut_.fetch_sub(nHandledFut, memory_order_acq_rel);  // proper sync with producer threads
     return nHandledFut;
 }
 

@@ -336,6 +336,36 @@ TYPED_TEST(LimitThreadBackTest, GOLD_quicker_to_fly)
     EXPECT_LE(limiter.nBuf(), 1u) << "REQ: 3rd task shall at leastpush 2nd to fly";
 }
 
+TYPED_TEST(LimitThreadBackTest, GOLD_fly_before_backFN)
+{
+    LimitThreadBack<TypeParam> limiter(1);
+    auto strand = limiter.tryStartStrand();
+    g_blockEntryFlag_1 = true;
+    g_marked = false;
+
+    ASSERT_TRUE(strand.newTaskOK(blockEntry_1, [&](SafePtr<void>) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!g_marked.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        EXPECT_TRUE(g_marked.load()) << "REQ: next entry flies before backFN returns";
+        this->doneTasks_.push_back(1);
+    }));
+    ASSERT_TRUE(strand.newTaskOK(
+        [] {
+            g_marked = true;
+            return make_over<bool>(true);
+        },
+        [&](SafePtr<void>) { this->doneTasks_.push_back(2); }));
+    EXPECT_EQ(1u, limiter.nBuf()) << "REQ: 2nd task waits in buf while 1st flies";
+
+    g_blockEntryFlag_1 = false;
+    waitFlyIdle(limiter);
+    EXPECT_EQ(1u, limiter.nBuf()) << "REQ: 2nd still buffered until main fill";
+    mainJoinAll(limiter);
+    std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
+    EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
+}
+
 #define BUF_FULL
 // ***********************************************************************************************
 TYPED_TEST(LimitThreadBackTest, GOLD_buf_full)
