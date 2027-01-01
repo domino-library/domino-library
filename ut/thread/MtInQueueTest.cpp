@@ -376,10 +376,10 @@ TEST_F(MtInQueueTest, clear_queue_cache_hdlr)
 }
 TEST_F(MtInQueueTest, cov_destructor)
 {
-    MtInQueue mtQ;  // cov destructor with ele left
+    MT_InQueue mtQ;  // cov destructor with ele left
     EXPECT_TRUE(mtQ.mt_pushOK<int>(make_over<int>(1))) << "REQ: push OK";
 
-    MtInQueue mtQ2;  // cov destructor without ele left
+    MT_InQueue mtQ2;  // cov destructor without ele left
 }
 
 #define HDLR

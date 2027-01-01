@@ -6,7 +6,7 @@
  */
 // ***********************************************************************************************
 // - Issue/why:
-//   . all common of eg UniSmartLog, UniCoutLog
+//   . all common of eg UniSmartLog, MT_UniCoutLog
 // ***********************************************************************************************
 #pragma once
 
@@ -19,7 +19,7 @@ using LogName = std::string;
 
 // ***********************************************************************************************
 // - mem safe: yes
-// - MT safe : yes of UniCoutLog, no of UniSmartLog
+// - MT safe : yes of MT_UniCoutLog, no of UniSmartLog
 #ifdef __FILE_NAME__  // g++12/c++20
 #define RLIB_LOG_LOC_ __FILE_NAME__ << ':' << __func__ << "():" << __LINE__ << ": "
 #else
@@ -30,9 +30,9 @@ namespace rlib
 {
 // ***********************************************************************************************
 // - closes one INF/WRN/ERR line, including when the streamed expression throws
-// - declared after the line object, so it runs while UniCoutLog::Line still holds coutMutex_()
+// - declared after the line object, so it runs while MT_UniCoutLog::Line still holds coutMutex_()
 // - std::dec restores the base only (dec/hex/oct). fixed, precision, boolalpha, showbase, fill stay
-// - flush: UniCoutLog only. SmartLog's streambuf::sync() is a no-op; text waits for forceSave()
+// - flush: MT_UniCoutLog only. SmartLog's streambuf::sync() is a no-op; text waits for forceSave()
 template<class Stream>
 class LogLineEnd
 {
@@ -58,7 +58,7 @@ private:
 }  // namespace rlib
 
 // ***********************************************************************************************
-// flush policy (the flag is for UniCoutLog; SmartLog ignores std::flush):
+// flush policy (the flag is for MT_UniCoutLog; SmartLog ignores std::flush):
 // - ERR: flush (to avoid loss)
 // - WRN: flush (to avoid loss)
 // - INF: NO flush (rely on stream buffer + atexit-flush; ~50% perf gain w/o flush)
@@ -77,16 +77,16 @@ private:
 // ***********************************************************************************************
 // - TRC/trace: hot-path event log for eg visualization (log -> Excel Gantt)
 //   . -13% perf gain: TRC(snprintf) vs INF(6-10 ostream operator<<)
-//   . -19% perf gain: TRC(fwrite) vs INF(out_->write())
+//   . -19% perf gain: TRC(fwrite) vs INF(mt_out_->write())
 //     type-safe composable formatting that printf can't match
 // - runtime switch: env var TRACE_OFF=1 disables TRC for pure-computation profiling
-namespace rlib { inline bool traceOn_ = (std::getenv("TRACE_OFF") == nullptr); }
+namespace rlib { inline bool mt_traceOn_ = (std::getenv("TRACE_OFF") == nullptr); }
 #define TRC(...) ((void)0)  // dummy, will be replaced by real
 
 // ***********************************************************************************************
 // - HID(): off in release (no WITH_HID_LOG); on for debug
 // - HID() uses cout since UniSmartLog is NOT MT safe
-// - MT safe : yes (UniCoutLog)
+// - MT safe : yes (MT_UniCoutLog)
 //   . no crash cout; lines may mix
 #if WITH_HID_LOG
 #define HID(content) do { \
@@ -118,7 +118,7 @@ inline std::recursive_mutex& coutMutex_() noexcept;
 // ***********************************************************************************************
 // - MT safe : yes (aStr is const ref)
 // - mem safe: yes
-inline void cout_ascii(const std::string& aStr) noexcept
+inline void mt_cout_ascii(const std::string& aStr) noexcept
 {
     std::lock_guard<std::recursive_mutex> guard(coutMutex_());  // sync_with_stdio(false) drops cout's own lock
     try {  // cout may except(eg ios_base::failure) though rare; try-catch is safest as a log
@@ -162,7 +162,7 @@ inline const char* mt_exceptInfo() noexcept
 
 // ***********************************************************************************************
 // "ddd/HH:MM:SS.123456" + '\0'. mt_formatTRC copies the 19 chars and overwrites '\0' with ' '.
-constexpr int MT_TS_LEN = 20;
+constexpr int TS_LEN = 20;
 
 // ***********************************************************************************************
 // - MT safe : yes
@@ -170,7 +170,7 @@ constexpr int MT_TS_LEN = 20;
 inline const char* mt_timestamp() noexcept
 {
     static thread_local char buf[] = "ddd/HH:MM:SS.123456";  // thread_local is MT safe
-    static_assert(sizeof(buf) == MT_TS_LEN, "mt_formatTRC copies the 19 chars before '\\0'");
+    static_assert(sizeof(buf) == TS_LEN, "mt_formatTRC copies the 19 chars before '\\0'");
     static thread_local std::time_t cachedSec_ = 0;  // same-sec cache (-15%): skip localtime_r+strftime
 
     const auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -187,7 +187,7 @@ inline const char* mt_timestamp() noexcept
 }
 
 // ***********************************************************************************************
-// - shared by UniCoutLog lines and HID
+// - shared by MT_UniCoutLog lines and HID
 // - function-local static: a TU may call HID during its own static init
 // - recursive: HID (eg SafePtr::operator->) can run inside INF's << content, which already holds this lock
 inline std::recursive_mutex& coutMutex_() noexcept
@@ -200,11 +200,11 @@ inline std::recursive_mutex& coutMutex_() noexcept
 // - format TRC: "timestamp msg\n" into thread_local buf
 // - MT safe : yes
 // - mem safe: yes (ret valid until next call from same thread)
-struct TrcBuf { const char* data; int len; };
-inline TrcBuf mt_formatTRC(const char* aFormat, va_list ap) noexcept
+struct MT_TrcBuf { const char* data; int len; };
+inline MT_TrcBuf mt_formatTRC(const char* aFormat, va_list ap) noexcept
 {
     static thread_local char buf[256];
-    constexpr int ntsp = MT_TS_LEN;  // memcpy skips a snprintf on this hot path
+    constexpr int ntsp = TS_LEN;  // memcpy skips a snprintf on this hot path
     std::memcpy(buf, mt_timestamp(), ntsp - 1);
     buf[ntsp - 1] = ' ';
     int nmsg = vsnprintf(buf + ntsp, sizeof(buf) - ntsp - 1, aFormat, ap);  // -1 for '\n'

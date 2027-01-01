@@ -7,7 +7,7 @@
 // ***********************************************************************************************
 // - ISSUE/why:
 //   . MT safe log:
-//     . UniSmartLog is NOT; UniCoutLog is YES & simplest
+//     . UniSmartLog is NOT; MT_UniCoutLog is YES & simplest
 //     . INF/WRN/ERR/HID/TRC/EMG: MT safe
 //     . TRC: highest perf
 //   . encapsulate cout/file for eg:
@@ -17,7 +17,7 @@
 //     . other unknown issue(s) that SmartLog can't fix
 //
 // - CORE:
-//   . out_
+//   . mt_out_
 //
 // - MT safe : yes
 // - class safe: yes
@@ -32,17 +32,17 @@
 namespace rlib
 {
 // ***********************************************************************************************
-class UniCoutLog
+class MT_UniCoutLog
 {
 public:
-    explicit UniCoutLog(const LogName&) noexcept {}  // compatible UniSmartLog
-    UniCoutLog() = default;
+    explicit MT_UniCoutLog(const LogName&) noexcept {}  // compatible UniSmartLog
+    MT_UniCoutLog() = default;
 
     // holds coutMutex_() until the temporary dies, so `oneLog() << a << b` is one critical section
     class Line
     {
     public:
-        Line() : lock_(coutMutex_()), os_(out_) {}  // lock_ is declared first, so out_ is read under the lock
+        Line() : lock_(coutMutex_()), os_(mt_out_) {}  // lock_ is declared first, so mt_out_ is read under the lock
 
         template<class T>
         Line& operator<<(T&& aVal) noexcept
@@ -69,19 +69,19 @@ public:
     static LogName uniLogName() noexcept { return ULN_DEFAULT; }
     static size_t nLog() noexcept { return 1; }
 
-    [[nodiscard]] static bool setLogFileOK(const std::string& aFileName) noexcept;
+    [[nodiscard]] static bool mt_setLogFileOK(const std::string& aFileName) noexcept;
 
 private:
     // nullptr = stdout. dup2 under flockfile; the FILE* stays put so fwrite cannot use-after-free
-    static bool redirectTrcOK_(const char* aPath) noexcept;
-    static void flushTrc_() noexcept;
+    static bool mt_redirectTrcOK_(const char* aPath) noexcept;
+    static void mt_flushTrc_() noexcept;
 
     // -------------------------------------------------------------------------------------------
 public:
-    static UniCoutLog              defaultUniLog_;
-    static std::atomic<size_t>     nLogLine_;  // ut only, simpler here
-    static std::ostream*           out_;
-    static std::ofstream           file_;
+    static MT_UniCoutLog        defaultUniLog_;
+    static std::atomic<size_t>  mt_nLogLine_;  // ut only, simpler here
+    static std::ostream*        mt_out_;
+    static std::ofstream        mt_file_;
 
 #ifdef IN_ALL_UT
     // -------------------------------------------------------------------------------------------
@@ -93,35 +93,35 @@ public:
     static void forceSaveAll_forUt() noexcept
     {
         std::lock_guard<std::recursive_mutex> guard(coutMutex_());  // workers may still be logging
-        out_->flush();
-        flushTrc_();
+        mt_out_->flush();
+        mt_flushTrc_();
     }
     static void rawDumpAll_forUt() noexcept {}  // cout's buf needs the lock; Die() must not take it
 
     static void dumpAll_forUt() {  // for ut case clean at the end
         std::lock_guard<std::recursive_mutex> guard(coutMutex_());
-        nLogLine_ = 0;
-        out_ = &std::cout;
-        file_.close();
-        redirectTrcOK_(nullptr);
+        mt_nLogLine_ = 0;
+        mt_out_ = &std::cout;
+        mt_file_.close();
+        mt_redirectTrcOK_(nullptr);
     }
-    static size_t logLen(const LogName& = ULN_DEFAULT) { return nLogLine_; }
+    static size_t logLen(const LogName& = ULN_DEFAULT) { return mt_nLogLine_; }
 #endif
 };
 
 // ***********************************************************************************************
 // static than inline, avoid ut conflict when coexist both UniLog
-[[maybe_unused]] static UniCoutLog::Line oneLog() { return UniCoutLog::oneLog(); }
+[[maybe_unused]] static MT_UniCoutLog::Line oneLog() { return MT_UniCoutLog::oneLog(); }
 
-using UniLog = UniCoutLog;
+using UniLog = MT_UniCoutLog;
 
 }  // namespace
 
 // ***********************************************************************************************
 // - override TRC fallback
-// - branch-predict: traceOn_ rarely flips -> well-predicted, ~0 overhead when enabled
+// - branch-predict: mt_traceOn_ rarely flips -> well-predicted, ~0 overhead when enabled
 #undef TRC
-#define TRC(...) do { if (rlib::traceOn_) rlib::UniCoutLog::trcPrintf(__VA_ARGS__); } while(0)
+#define TRC(...) do { if (rlib::mt_traceOn_) rlib::MT_UniCoutLog::trcPrintf(__VA_ARGS__); } while(0)
 
 // ***********************************************************************************************
 // YYYY-MM-DD  Who       v)Modification Description
@@ -132,7 +132,7 @@ using UniLog = UniCoutLog;
 // 2025-04-07  CSZ       3)tolerate exception
 // 2026-03-13  CSZ       4)log to file than cout
 // 2026-09-20  CSZ       - dropAllBuf_forUt / forceSaveAll_forUt stubs (SmartLog dual)
-// 2026-10-01  CSZ       5)MT safe UniCoutLog
+// 2026-10-01  CSZ       5)MT safe MT_UniCoutLog
 // 2026-10-02  CSZ       - enhance log when soak failed
 // 2026-10-08  CSZ       - TRC: MT safe
 // ***********************************************************************************************

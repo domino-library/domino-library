@@ -6,9 +6,9 @@
  */
 // ***********************************************************************************************
 // - Why:
-//   . alt AsyncBack by limit thread# (limited resource) but may wait more time for free thread
-//   . avoid create/destroy thread, 10~100 faster than AsyncBack
-//   . code more complex than AsyncBack
+//   . alt MT_AsyncBack by limit thread# (limited resource) but may wait more time for free thread
+//   . avoid create/destroy thread, 10~100 faster than MT_AsyncBack
+//   . code more complex than MT_AsyncBack
 //
 // - Use-safe: yes
 // - MT safe:
@@ -31,20 +31,20 @@
 namespace rlib
 {
 // ***********************************************************************************************
-class ThPoolBack : public ThreadBack
+class MT_ThPoolBack : public MT_ThreadBack
 {
 public:
     // @param aMaxThread: thread pool size; 0 or > MAX_THREAD -> MAX_THREAD (with warning)
     // @except if any thread cannot be created/joinable
-    explicit ThPoolBack(size_t aMaxThread = MAX_THREAD) noexcept(false);
-    ~ThPoolBack() noexcept override { clean_(); }
+    explicit MT_ThPoolBack(size_t aMaxThread = MAX_THREAD) noexcept(false);
+    ~MT_ThPoolBack() noexcept override { clean_(); }
 
-    ThPoolBack(const ThPoolBack&) = delete;
-    ThPoolBack& operator=(const ThPoolBack&) = delete;
-    ThPoolBack(ThPoolBack&&) = delete;
-    ThPoolBack& operator=(ThPoolBack&&) = delete;
+    MT_ThPoolBack(const MT_ThPoolBack&) = delete;
+    MT_ThPoolBack& operator=(const MT_ThPoolBack&) = delete;
+    MT_ThPoolBack(MT_ThPoolBack&&) = delete;
+    MT_ThPoolBack& operator=(MT_ThPoolBack&&) = delete;
 
-    using ThreadBack::newTaskOK;  // fn, back, args...
+    using MT_ThreadBack::newTaskOK;  // fn, back, args...
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
     [[nodiscard]] size_t nFly() const noexcept { return nIn_ - mt_nDone_.load(std::memory_order_acquire); }  // no mutex
     [[nodiscard]] size_t nFut() const noexcept override { return nIn_; }

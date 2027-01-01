@@ -6,7 +6,7 @@
  */
 // ***********************************************************************************************
 // - Why/VALUE:
-//   . help eg MsgSelf, ThreadBack, MtInQueue to wakeup main thread by mt_pingMainTH()
+//   . help eg MsgSelf, MT_ThreadBack, MT_InQueue to wakeup main thread by mt_pingMainTH()
 //     . simpler than para to constructing above class(es)
 //   . can base on MT_Notifier
 //     . this file is an example, users can define their own MT_PingMainTH.hpp - eg condition_variable

@@ -31,7 +31,7 @@ Talk is cheap. Let $\color{red}{\textsf{AI}}$ show you the library details:
 
 - **SmartLog**
 
-- **ThreadBack:** time-cost event running in a separate thread → callback main thread.
+- **MT_ThreadBack:** time-cost event running in a separate thread → callback main thread.
 
 ## Engineering
 

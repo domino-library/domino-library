@@ -12,7 +12,7 @@ using namespace std;
 namespace rlib
 {
 // ***********************************************************************************************
-ThPoolBack::ThPoolBack(size_t aMaxThread)
+MT_ThPoolBack::MT_ThPoolBack(size_t aMaxThread)
 {
     try {
         // validate: 0 or above default -> default (avoid overflow)
@@ -25,16 +25,16 @@ ThPoolBack::ThPoolBack(size_t aMaxThread)
         // create threads
         thPool_.reserve(aMaxThread);  // not construct any thread
         for (size_t i = 0; i < aMaxThread; ++i)
-            thPool_.emplace_back(&ThPoolBack::mt_threadMain_, this);
+            thPool_.emplace_back(&MT_ThPoolBack::mt_threadMain_, this);
     } catch(...) {  // GCOVR_EXCL_START ut can't cover this branch; rare but safer
         clean_();
-        EMG("(ThPoolBack) Except=%s when creating nThread=%zu", mt_exceptInfo(), aMaxThread);
+        EMG("(MT_ThPoolBack) Except=%s when creating nThread=%zu", mt_exceptInfo(), aMaxThread);
         throw;  // break constructor
     }  // GCOVR_EXCL_STOP
 }
 
 // ***********************************************************************************************
-void ThPoolBack::clean_() noexcept
+void MT_ThPoolBack::clean_() noexcept
 {
     {
         // must hold mutex: otherwise worker may check stop=false, miss notify, then wait forever
@@ -48,7 +48,7 @@ void ThPoolBack::clean_() noexcept
             th.join();  // safer: avoid terminate when destruct th
     // Joined: each worker has already spliced its node into mt_doneQ_. Do not run backFN (it may newTaskOK()).
     if (nIn_ != 0)
-        WRN("(ThPoolBack) discard nFut=" << nIn_);
+        WRN("(MT_ThPoolBack) discard nFut=" << nIn_);
     mt_taskQ_.clear();
     mt_doneQ_.clear();
     nIn_ = 0;
@@ -56,7 +56,7 @@ void ThPoolBack::clean_() noexcept
 }
 
 // ***********************************************************************************************
-size_t ThPoolBack::hdlDoneFut(UniLog& oneLog) noexcept
+size_t MT_ThPoolBack::hdlDoneFut(UniLog& oneLog) noexcept
 {
     // Snapshot: a backFN that submits more work must not keep this call draining forever.
     // list's default ctor does not allocate, and swap does not throw.
@@ -76,7 +76,7 @@ size_t ThPoolBack::hdlDoneFut(UniLog& oneLog) noexcept
         auto& task = done.front();
         --nIn_;  // before backFN, so LimitThreadBack sees the freed slot
         try { task.backFN_(SafePtr<void>(std::move(task.mt_ret_))); }  // crossed
-        catch (...) { ERR("(ThPoolBack) backFN() except=" << mt_exceptInfo()); }
+        catch (...) { ERR("(MT_ThPoolBack) backFN() except=" << mt_exceptInfo()); }
         done.pop_front();  // ~backFN on this (main) thread
         ++nHandled;
     }
@@ -84,7 +84,7 @@ size_t ThPoolBack::hdlDoneFut(UniLog& oneLog) noexcept
 }
 
 // ***********************************************************************************************
-void ThPoolBack::mt_threadMain_() noexcept
+void MT_ThPoolBack::mt_threadMain_() noexcept
 {
     for (;;)
     {
@@ -104,12 +104,12 @@ void ThPoolBack::mt_threadMain_() noexcept
             mine.splice(mine.end(), mt_taskQ_, mt_taskQ_.begin());  // mv 1st task to mine
         }
 
-        // exception stays on this thread (same as AsyncBack). backFN sees a null ret.
+        // exception stays on this thread (same as MT_AsyncBack). backFN sees a null ret.
         // ~backFN runs later, when the main thread drops the node.
         auto& task = mine.front();
         try { task.mt_ret_ = task.mt_entryFN_(); }
         catch (...) {
-            EMG("(ThPoolBack) entryFN() except=%s", mt_exceptInfo());
+            EMG("(MT_ThPoolBack) entryFN() except=%s", mt_exceptInfo());
         }
         task.mt_entryFN_ = nullptr;  // drop captures before main can run backFN_
 
@@ -123,14 +123,14 @@ void ThPoolBack::mt_threadMain_() noexcept
 }
 
 // ***********************************************************************************************
-void ThPoolBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLog&) noexcept
+void MT_ThPoolBack::newTask_(MT_SafeThEntryFN aEntryFN, UsrBackFN aBackFN, UniLog&) noexcept
 {
     try {
         // PRE: newTaskOK() passed a valid entry and aBackFN.
         // Node first, then the constructor moves. bad_alloc leaves aBackFN here.
         // splice into the shared list does not allocate.
         list<MT_ThTaskInfo_> one;
-        one.emplace_back(std::move(mt_aEntryFN), std::move(aBackFN));  // GCOVR_EXCL_BR_LINE bad_alloc only
+        one.emplace_back(std::move(aEntryFN), std::move(aBackFN));  // GCOVR_EXCL_BR_LINE bad_alloc only
         {
             lock_guard lock(mt_mutex_);
             mt_taskQ_.splice(mt_taskQ_.end(), one);
@@ -140,7 +140,7 @@ void ThPoolBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLo
     } catch(...) {  // GCOVR_EXCL_START ut can't cover: emplace or lock throws
         // emplace throws before the move. lock() throws after aBackFN is inside one,
         // and unwinding destroys it, so aBackFN here may already be empty.
-        EMG("(ThPoolBack) except=%s in newTaskOK", mt_exceptInfo());
+        EMG("(MT_ThPoolBack) except=%s in newTaskOK", mt_exceptInfo());
         failBack_(aBackFN);
     }  // GCOVR_EXCL_STOP
 }

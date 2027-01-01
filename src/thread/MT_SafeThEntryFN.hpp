@@ -48,7 +48,7 @@ template<> struct is_entry_arg<std::string> : std::true_type {};     // alter: s
 // ***********************************************************************************************
 class MT_SafeThEntryFN {
 public:
-    // like std::thread(mt_aFN, mt_aArgPack...): empty mt_aArgPack is the no-arg task
+    // like std::thread(aFN, aArgPack...): empty aArgPack is the no-arg task
     template<class aUsrEntryFN, class... aEntryArgPack, std::enable_if_t<is_entry_fn<aUsrEntryFN>::value, int> = 0>
     MT_SafeThEntryFN(aUsrEntryFN, aEntryArgPack&&...) noexcept;
 
@@ -76,11 +76,11 @@ private:
         aUsrEntryFN  mt_fn_;
         aEntryArgTup mt_argTup_;
 
-        MT_FnWithArgs_T_(aUsrEntryFN mt_aFN, aEntryArgTup mt_aArgTup)
-            : mt_fn_(mt_aFN), mt_argTup_(std::move(mt_aArgTup)) {}
+        MT_FnWithArgs_T_(aUsrEntryFN aFN, aEntryArgTup aArgTup)
+            : mt_fn_(aFN), mt_argTup_(std::move(aArgTup)) {}
         SafePtrOver<void> mt_call() override {
             return std::apply(
-                [&](auto&... mt_aArgPack) -> SafePtrOver<void> { return mt_fn_(std::move(mt_aArgPack)...); },
+                [&](auto&... aArgPack) -> SafePtrOver<void> { return mt_fn_(std::move(aArgPack)...); },
                 mt_argTup_
             );
         }
@@ -94,12 +94,12 @@ private:
 
 // ***********************************************************************************************
 template<class aUsrEntryFN, class... aEntryArgPack, std::enable_if_t<is_entry_fn<aUsrEntryFN>::value, int>>
-MT_SafeThEntryFN::MT_SafeThEntryFN(aUsrEntryFN mt_aFN, aEntryArgPack&&... mt_aArgPack) noexcept
+MT_SafeThEntryFN::MT_SafeThEntryFN(aUsrEntryFN aFN, aEntryArgPack&&... aArgPack) noexcept
 {
-    static_assert(std::is_invocable_r_v<SafePtrOver<void>, decltype(+mt_aFN)&, std::decay_t<aEntryArgPack>...>,
+    static_assert(std::is_invocable_r_v<SafePtrOver<void>, decltype(+aFN)&, std::decay_t<aEntryArgPack>...>,
         "(MT_SafeThEntryFN) entry fn must return SafePtrOver<R>");
 
-    const auto fn = +mt_aFN;  // to function ptr
+    const auto fn = +aFN;  // to function ptr
     if constexpr (std::is_pointer_v<aUsrEntryFN>) {
         if (!fn)
         {
@@ -111,14 +111,14 @@ MT_SafeThEntryFN::MT_SafeThEntryFN(aUsrEntryFN mt_aFN, aEntryArgPack&&... mt_aAr
     // null SafePtrOver / later empty-after-move: reject before or while taking, never share the arg
     if constexpr (sizeof...(aEntryArgPack) > 0) {
         bool canTakeover = true;
-        ((canTakeover &= checkEntryArg_(std::forward<aEntryArgPack>(mt_aArgPack))), ...);
+        ((canTakeover &= checkEntryArg_(std::forward<aEntryArgPack>(aArgPack))), ...);
         if (!canTakeover) return;
     }
 
     try {
         using aEntryArgTup = std::tuple<std::decay_t<aEntryArgPack>...>;
         mt_fnWithArgs_.reset(new MT_FnWithArgs_T_<decltype(fn), aEntryArgTup>(
-            fn, aEntryArgTup{takeoverArg_(std::forward<aEntryArgPack>(mt_aArgPack))...}
+            fn, aEntryArgTup{takeoverArg_(std::forward<aEntryArgPack>(aArgPack))...}
         ));
     } catch (...) {  // GCOVR_EXCL_START alloc or copy throw inside takeoverArg_()
         EMG("(MT_SafeThEntryFN) construction except=%s", mt_exceptInfo());

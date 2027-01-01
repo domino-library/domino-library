@@ -39,7 +39,7 @@
 //
 // LimitThreadBackTest keeps the contracts this business cannot pin down:
 // FIFO across strands, a full buffer, a refusal that leaves the caller's argument,
-// move / exception / limiter lifetime. LoadTest runs both ThPoolBack and AsyncBack.
+// move / exception / limiter lifetime. LoadTest runs both MT_ThPoolBack and MT_AsyncBack.
 // ***********************************************************************************************
 #include <algorithm>
 #include <array>
@@ -986,7 +986,7 @@ template<class aDom, class aBack> struct LoadTest
     {
         std::string trace = "seed=" + std::to_string(UnitTest::GetInstance()->random_seed())
             + " " + runName()
-            + (std::is_same_v<aBack, AsyncBack> ? " AsyncBack" : " ThPoolBack")
+            + (std::is_same_v<aBack, MT_AsyncBack> ? " MT_AsyncBack" : " MT_ThPoolBack")
             + (keepDom() ? " keepDom" : " dropDom");
         if (hit_ == Hit_::Buf)
             trace += " hit=buf buf=" + std::to_string(bufLimit_);
@@ -1421,12 +1421,12 @@ void runLoad_(bool aFailed)
 
 using LoadRun_ = void (*)(bool);
 constexpr LoadRun_ kLoadRun[] = {
-    &runLoad_<MinPriDom, ThPoolBack>,
-    &runLoad_<MinPriDom, AsyncBack>,
-    &runLoad_<MaxNofreeDom, ThPoolBack>,
-    &runLoad_<MaxNofreeDom, AsyncBack>,
-    &runLoad_<MaxDom, ThPoolBack>,
-    &runLoad_<MaxDom, AsyncBack>,
+    &runLoad_<MinPriDom, MT_ThPoolBack>,
+    &runLoad_<MinPriDom, MT_AsyncBack>,
+    &runLoad_<MaxNofreeDom, MT_ThPoolBack>,
+    &runLoad_<MaxNofreeDom, MT_AsyncBack>,
+    &runLoad_<MaxDom, MT_ThPoolBack>,
+    &runLoad_<MaxDom, MT_AsyncBack>,
 };
 
 // ***********************************************************************************************
@@ -1472,7 +1472,7 @@ struct StrandOwner {
 
 template<class aBack>
 struct LoadTestUser : UtInitObjAnywhere {};
-using LoadBacks = Types<ThPoolBack, AsyncBack>;
+using LoadBacks = Types<MT_ThPoolBack, MT_AsyncBack>;
 TYPED_TEST_SUITE(LoadTestUser, LoadBacks);
 
 // A handler already posted for owner A submits on A's strand, even if B is admitted before it runs.

@@ -638,8 +638,8 @@ static string buildHazardChain_(Domino& dom, int k)
 // trace off: TRC on every flip would hide the walk cost.
 TEST(DominoMemTest, hazardMerge_deduceTime)
 {
-    const bool prevTrace = traceOn_;
-    traceOn_ = false;
+    const bool prevTrace = mt_traceOn_;
+    mt_traceOn_ = false;
 
     std::cout << "hazard-merge deduce (TRACE off), one setState(s=true):\n";
     long long prevUs = 0;
@@ -663,7 +663,7 @@ TEST(DominoMemTest, hazardMerge_deduceTime)
         if (us > 3'000'000)
             break;
     }
-    traceOn_ = prevTrace;
+    mt_traceOn_ = prevTrace;
 }
 
 }  // namespace

@@ -110,7 +110,7 @@ struct LimitThreadBackTest : UtInitObjAnywhere
     // -------------------------------------------------------------------------------------------
     std::vector<int> doneTasks_;
 };
-using LimitBacks = Types<ThPoolBack, AsyncBack>;
+using LimitBacks = Types<MT_ThPoolBack, MT_AsyncBack>;
 TYPED_TEST_SUITE(LimitThreadBackTest, LimitBacks);
 
 #define NORMAL
@@ -619,7 +619,7 @@ TYPED_TEST(LimitThreadBackTest, nullEntry_keepsArg_throwIsCaught)
 }
 
 static_assert(!std::is_copy_constructible_v<Strand>);
-static_assert(!std::is_convertible_v<LimitThreadBack<ThPoolBack>*, ThreadBack*>);
-static_assert(!std::is_convertible_v<LimitThreadBack<AsyncBack>*, ThreadBack*>);
+static_assert(!std::is_convertible_v<LimitThreadBack<MT_ThPoolBack>*, MT_ThreadBack*>);
+static_assert(!std::is_convertible_v<LimitThreadBack<MT_AsyncBack>*, MT_ThreadBack*>);
 
 }  // namespace

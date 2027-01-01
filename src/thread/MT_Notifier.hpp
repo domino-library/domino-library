@@ -56,7 +56,7 @@ public:
 // YYYY-MM-DD  Who       v)Modification Description
 // ..........  .........   .......................................................................
 // 2023-09-20  CSZ       1)create
-// 2023-09-21  CSZ       - timer based on ThreadBack
+// 2023-09-21  CSZ       - timer based on MT_ThreadBack
 // 2023-10-26  CSZ       - timer based on sem_timedwait()
 // 2024-07-04  CSZ       - sem_getvalue() is not MT safe, replaced
 // 2026-03-31  CSZ       2)immune to system clock changes (pthread_cond + CLOCK_MONOTONIC)

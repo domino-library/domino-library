@@ -391,7 +391,7 @@ struct std::owner_less<rlib::SafeWeak<T>>
 // 2026-04-28  CSZ       - drop redundant SafePtr→SafeWeak conversion op (SafeWeak ctor covers all)
 // 2026-06-08  CSZ       - perf: ==/!=/< & hash compare raw-ptr identity (no refcount churn on map keys)
 // 2026-10-14  CSZ       - EMG in rare err
-// 2026-11-04  CSZ       - new_safe + handover() to enhance eg MtInQueue's push safety
+// 2026-11-04  CSZ       - new_safe + handover() to enhance eg MT_InQueue's push safety
 // 2026-11-10  CSZ       - drop handover; focus on safer shared_ptr
 // ***********************************************************************************************
 // - Q&A

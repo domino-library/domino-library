@@ -4,7 +4,7 @@
  * Licensed under the BSD 3 Clause license
  * SPDX-License-Identifier: BSD-3-Clause
  */
-#define  THREAD_BACK_TYPE  ThPoolBack
+#define  THREAD_BACK_TYPE  MT_ThPoolBack
 #define  THREAD_BACK_TEST  ThPoolBackTest
 #include "ThreadBackTest.hpp"
 #undef   THREAD_BACK_TYPE
@@ -18,14 +18,14 @@ namespace rlib
 {
 namespace {
 std::atomic<bool> g_inTask{false};
-ThPoolBack* g_pool = nullptr;       // dtor test watches the pool's own stop flag
+MT_ThPoolBack* g_pool = nullptr;       // dtor test watches the pool's own stop flag
 }
 // ***********************************************************************************************
 TEST_F(ThPoolBackTest, performance)
 {
     const size_t maxThread = 100;  // github ci can afford 100 (1000+ slower than belinb03)
 
-    ThPoolBack thPoolBack(maxThread);
+    MT_ThPoolBack thPoolBack(maxThread);
     auto start = high_resolution_clock::now();
     for (size_t i = 0; i < maxThread; i++)
         EXPECT_TRUE(thPoolBack.newTaskOK(
@@ -39,11 +39,11 @@ TEST_F(ThPoolBackTest, performance)
     for (size_t nHandled = 0; nHandled < maxThread; nHandled += thPoolBack.hdlDoneFut())
         timedwait();
     auto dur = duration_cast<microseconds>(high_resolution_clock::now() - start);
-    HID("ThPoolBack cost=" << dur.count() << "us");
-    // - belinb03 :  8~ 20 faster than AsyncBack
-    // - github ci: 40~100 slower than AsyncBack
+    HID("MT_ThPoolBack cost=" << dur.count() << "us");
+    // - belinb03 :  8~ 20 faster than MT_AsyncBack
+    // - github ci: 40~100 slower than MT_AsyncBack
 
-    AsyncBack asyncBack(maxThread);
+    MT_AsyncBack asyncBack(maxThread);
     start = high_resolution_clock::now();
     for (size_t i = 0; i < maxThread; i++)
         EXPECT_TRUE(asyncBack.newTaskOK(
@@ -57,7 +57,7 @@ TEST_F(ThPoolBackTest, performance)
     for (size_t nHandled = 0; nHandled < maxThread; nHandled += asyncBack.hdlDoneFut())
         timedwait();
     dur = duration_cast<microseconds>(high_resolution_clock::now() - start);
-    HID("AsyncBack cost=" << dur.count() << "us");
+    HID("MT_AsyncBack cost=" << dur.count() << "us");
 }
 
 // ***********************************************************************************************
@@ -67,7 +67,7 @@ TEST_F(ThPoolBackTest, dtor_discards_finished_and_queued_backFN)
     g_inTask = false;
     std::atomic<int> nBack{0};
     {
-        ThPoolBack pool(1);
+        MT_ThPoolBack pool(1);
         g_pool = &pool;
         EXPECT_TRUE(pool.newTaskOK(
             []() -> SafePtrOver<void> {
@@ -90,8 +90,8 @@ TEST_F(ThPoolBackTest, dtor_discards_finished_and_queued_backFN)
 // ***********************************************************************************************
 TEST_F(ThPoolBackTest, hugeCap_forcesDefault)
 {
-    ThPoolBack pool(size_t(-1));
-    EXPECT_EQ(ThPoolBack{}.nMaxFly(), pool.nMaxFly())
+    MT_ThPoolBack pool(size_t(-1));
+    EXPECT_EQ(MT_ThPoolBack{}.nMaxFly(), pool.nMaxFly())
         << "REQ: above default is forced to the default pool size";
 }
 

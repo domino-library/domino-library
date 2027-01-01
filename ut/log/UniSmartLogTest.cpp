@@ -19,9 +19,9 @@ TEST_F(UniSmartLogTest, TRC_endToEnd_smartLogOutput_and_traceOff)
 {
     struct RestoreTrace
     {
-        bool saved = traceOn_;
-        RestoreTrace() { traceOn_ = true; }
-        ~RestoreTrace() { traceOn_ = saved; }
+        bool saved = mt_traceOn_;
+        RestoreTrace() { mt_traceOn_ = true; }
+        ~RestoreTrace() { mt_traceOn_ = saved; }
     };
     RestoreTrace restoreTrace;
     // TRC-on: trace appears in defaultUniLog_'s SmartLog buffer
@@ -30,8 +30,8 @@ TEST_F(UniSmartLogTest, TRC_endToEnd_smartLogOutput_and_traceOff)
     const auto lenAfterOn = UniSmartLog::defaultUniLog_.trcOut().size();
     EXPECT_GT(lenAfterOn, lenBefore) << "REQ: TRC-on writes to DEFAULT SmartLog";
 
-    // TRC-off: no additional output (TRC macro checks traceOn_)
-    traceOn_ = false;
+    // TRC-off: no additional output (TRC macro checks mt_traceOn_)
+    mt_traceOn_ = false;
     TRC("should not appear %d", 99);
     const auto lenAfterOff = UniSmartLog::defaultUniLog_.trcOut().size();
     EXPECT_EQ(lenAfterOn, lenAfterOff) << "REQ: TRC-off produces no output";

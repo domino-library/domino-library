@@ -9,13 +9,13 @@
 //   . How to coordinate main thread(containing all logic) with other threads(time-consuming tasks)
 //
 // - Usage/how:
-//                    [main thread]
-//                         |
-//                         | std::async()    [new thread]
-//  AsyncBack::newTaskOK() |--------------------->| MT_SafeThEntryFN()  // time-consuming task eg block to rec msg
-//                         |                      |
-//             UsrBackFN() |<.....................| (over)
-//                         |                      |
+//                       [main thread]
+//                            |
+//                            | std::async()    [new thread]
+//  MT_AsyncBack::newTaskOK() |--------------------->| MT_SafeThEntryFN()  // time-consuming task eg block to rec msg
+//                            |                      |
+//                UsrBackFN() |<.....................| (over)
+//                            |                      |
 //
 // - core: UsrBackFN
 //   . after MT_SafeThEntryFN() end in "other thread", UsrBackFN() is auto-run in MAIN THREAD - key diff async()
@@ -28,12 +28,12 @@
 //     . std::future (to msg from other thread back to main thread)
 //
 // - REQ:
-//   * run MT_SafeThEntryFN() in new thread by async() (common in ThreadBack, async here)
+//   * run MT_SafeThEntryFN() in new thread by async() (common in MT_ThreadBack, async here)
 //   * when MT_SafeThEntryFN() finished, auto rouse main thread to run UsrBackFN()
 //   . MT_SafeThEntryFN() ret T(succ)/F(fail)
 //     . this ret is as input para of UsrBackFN(); if eg async() fail, this para=F also
-//   * AsyncBack is for normal/most scenario, may NOK for huge threads, high throughput, etc
-//   * ONLY call AsyncBack in main-thread
+//   * MT_AsyncBack is for normal/most scenario, may NOK for huge threads, high throughput, etc
+//   * ONLY call MT_AsyncBack in main-thread
 //
 // - Use-safe: yes with condition:
 //   . not support TOO many threads (used-up thread resource; impossible in most/normal cases)
@@ -62,14 +62,14 @@ struct MT_AsyncTaskInfo {
 };
 
 // ***********************************************************************************************
-class AsyncBack : public ThreadBack
+class MT_AsyncBack : public MT_ThreadBack
 {
 public:
     // @param aReserve: fut_backFN_S_ capacity. 0 or > RESERVE_ASYNC -> RESERVE_ASYNC (warning)
-    explicit AsyncBack(size_t aReserve = RESERVE_ASYNC) noexcept(false);
-    ~AsyncBack() noexcept;
+    explicit MT_AsyncBack(size_t aReserve = RESERVE_ASYNC) noexcept(false);
+    ~MT_AsyncBack() noexcept;
 
-    using ThreadBack::newTaskOK;  // fn, back, args...
+    using MT_ThreadBack::newTaskOK;  // fn, back, args...
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
 
     [[nodiscard]] size_t nFly() const noexcept { return fut_backFN_S_.size() - mt_nDoneFut_.load(std::memory_order_acquire); }
@@ -90,7 +90,7 @@ private:
 
 #ifdef IN_ALL_UT
 public:
-    auto& mt_nDoneFut() { return mt_nDoneFut_; }
+    auto& nDoneFut_forUt() { return mt_nDoneFut_; }
     void waitAllFut_forUt()
     {
         for (auto& fut_backFN : fut_backFN_S_)
@@ -111,24 +111,21 @@ public:
 // 2023-08-18  CSZ       - rm mt_nFinishedThread_
 // 2023-09-14  CSZ       2)align with MsgSelf
 // 2023-10-25  CSZ       - with semaphore's wait-notify
-// 2024-07-10  CSZ       - mv common to base=ThreadBack
+// 2024-07-10  CSZ       - mv common to base=MT_ThreadBack
 // 2025-03-21  CSZ       3)enable exception: tolerate except is safer; can't recover except->terminate
 // 2026-04-09  CSZ       - can limit max async
 // 2026-10-13  CSZ       - enhance & unify dtor
-// 2026-10-14  CSZ       - futures and hdlDoneFut live here, not in ThreadBack
+// 2026-10-14  CSZ       - futures and hdlDoneFut live here, not in MT_ThreadBack
 // 2026-11-23  CSZ       4)focus on unlimited resource; mv limited to LimitThreadBack
 // ***********************************************************************************************
 // - Q&A:
-//   . MT_/mt_ prefix
-//     . MT = multi-thread: mark it to run in diff thread
-//     . most func/variable are in main-thread, so w/o this prefix
 //   . must save future<>
 //     . otherwise the thread looks like serialized with main thread
 //   . limit thread#?
 //     . eg linsee's /proc/sys/kernel/threads-max=154w, cloud=35w
 //       . /proc/sys/kernel/threads-max is for each process
 //       . so no necessary to limit
-//     . most code in main-thread -> very little (eg 1%) in ThreadBack, shouldn't be many threads
+//     . most code in main-thread -> very little (eg 1%) in MT_ThreadBack, shouldn't be many threads
 //   . cancel thread?
 //     . async not support cancel
 //     . usr-self can cancel by eg flag

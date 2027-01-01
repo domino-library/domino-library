@@ -14,7 +14,7 @@
 
 // Includers define these before the include. Defaults make the header compile on its own.
 #ifndef THREAD_BACK_TYPE
-#define THREAD_BACK_TYPE AsyncBack
+#define THREAD_BACK_TYPE MT_AsyncBack
 #define THREAD_BACK_TEST ThreadBackTest
 #endif
 
@@ -28,7 +28,7 @@ inline std::atomic<bool> g_tbCanEnd{false};
 inline std::atomic<int>  g_tbStep{0};
 
 // ***********************************************************************************************
-inline void drainDoneFut(ThreadBack& back)
+inline void drainDoneFut(MT_ThreadBack& back)
 {
     // nFut()==0: done. handled some: try again now. handled 0: sleep until ping.
     while (back.nFut() > 0)
@@ -66,17 +66,17 @@ struct THREAD_BACK_TEST : public UtInitObjAnywhere
 
 #define THREAD_AND_BACK
 // ***********************************************************************************************
-// Shared contract. AsyncBack ships the result in a future (picture). ThPoolBack posts it to a
+// Shared contract. MT_AsyncBack ships the result in a future (picture). MT_ThPoolBack posts it to a
 // done list; hdlDoneFut is virtual and drains that list. backFN still runs on the main thread.
 //                                  [main thread]
 //                                       |
 //                                       | std::async()    [new thread]
-//               ThreadBack::newTaskOK() |--------------------->| MT_SafeThEntryFN()
+//            MT_ThreadBack::newTaskOK() |--------------------->| MT_SafeThEntryFN()
 //    [future, UsrBackFN]->fut_backFN_S_ |                      |
 //                                       |                      |
 //                                       |                      |
 //                                       |<.....................| future<>
-//        ThreadBack::hdlDoneFut() |
+//           MT_ThreadBack::hdlDoneFut() |
 //                                       |
 TEST_F(THREAD_BACK_TEST, GOLD_entryFn_inNewThread_thenBackFn_inMainThread_withTimedWait)
 {
@@ -443,7 +443,7 @@ TEST_F(THREAD_BACK_TEST, dtor_discards_ready_backFN)
     EXPECT_EQ(0, nBack.load()) << "REQ: dtor does not run a ready backFN";
 }
 // backFN may submit. That completion can land before backFN returns, and this call must not run it.
-// AsyncBack caps the call at the done-count it loaded on entry. ThPoolBack drains a swapped snapshot.
+// MT_AsyncBack caps the call at the done-count it loaded on entry. MT_ThPoolBack drains a swapped snapshot.
 // waitAllFut_forUt from this backFN is safe only because the snapshot holds this one task:
 // its slot is already freed, so nFut() is 0 before the nested submit and 1 after.
 TEST_F(THREAD_BACK_TEST, hdlDoneFut_doesNotDrain_taskSubmittedByBackFN)
@@ -456,7 +456,7 @@ TEST_F(THREAD_BACK_TEST, hdlDoneFut_doesNotDrain_taskSubmittedByBackFN)
             if (threadBack_.nFut() != 0)
             {
                 ADD_FAILURE() << "precond: snapshot holds only this task";
-                return;  // else ThPoolBack::waitAllFut_forUt deadlocks
+                return;  // else MT_ThPoolBack::waitAllFut_forUt deadlocks
             }
             EXPECT_TRUE(threadBack_.newTaskOK(
                 [] { return make_over<int>(7); },

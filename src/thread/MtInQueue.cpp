@@ -15,14 +15,14 @@ using namespace std;
 namespace rlib
 {
 // ***********************************************************************************************
-MtInQueue::~MtInQueue() noexcept
+MT_InQueue::~MT_InQueue() noexcept
 {
     if (const auto nEle = size(true))
         WRN("(MtQ) discard nEle=" << nEle);  // main thread can WRN()
 }
 
 // ***********************************************************************************************
-deque<SafePtrOver<void>>::iterator MtInQueue::begin_() noexcept
+deque<SafePtrOver<void>>::iterator MT_InQueue::begin_() noexcept
 {
     if (cache_.empty())
     {
@@ -44,7 +44,7 @@ deque<SafePtrOver<void>>::iterator MtInQueue::begin_() noexcept
 }
 
 // ***********************************************************************************************
-void MtInQueue::clearAll() noexcept
+void MT_InQueue::clearAll() noexcept
 {
     if (! mt_reqMainTH(__func__))
         return;
@@ -60,13 +60,13 @@ void MtInQueue::clearAll() noexcept
 }
 
 // ***********************************************************************************************
-void MtInQueue::clearHdlrPool() noexcept
+void MT_InQueue::clearHdlrPool() noexcept
 {
     decltype(tid_hdlr_S_)().swap(tid_hdlr_S_);
 }
 
 // ***********************************************************************************************
-size_t MtInQueue::handleAllEle() noexcept
+size_t MT_InQueue::handleAllEle() noexcept
 {
     if (! mt_reqMainTH(__func__))
         return 0;
@@ -87,7 +87,7 @@ size_t MtInQueue::handleAllEle() noexcept
 }
 
 // ***********************************************************************************************
-size_t MtInQueue::handleCacheEle_() noexcept
+size_t MT_InQueue::handleCacheEle_() noexcept
 {
     const auto nEle = cache_.size();
     while (! cache_.empty())
@@ -120,7 +120,7 @@ size_t MtInQueue::handleCacheEle_() noexcept
 }
 
 // ***********************************************************************************************
-SafePtrOver<void> MtInQueue::pop() noexcept
+SafePtrOver<void> MT_InQueue::pop() noexcept
 {
     // nothing
     auto&& it = begin_();
@@ -134,7 +134,7 @@ SafePtrOver<void> MtInQueue::pop() noexcept
 }
 
 // ***********************************************************************************************
-size_t MtInQueue::size(bool canBlock) const noexcept
+size_t MT_InQueue::size(bool canBlock) const noexcept
 {
     if (canBlock)
     {
@@ -151,12 +151,12 @@ size_t MtInQueue::size(bool canBlock) const noexcept
 }
 
 // ***********************************************************************************************
-MtInQueue& mt_getQ() noexcept
+MT_InQueue& mt_getQ() noexcept
 {
     // - not exist if nobody call this func
     // - c++11: function-local static init is MT safe
     // - can't via ObjAnywhere that's not MT safe
-    static MtInQueue s_mtQ;
+    static MT_InQueue s_mtQ;
 
     return s_mtQ;
 }

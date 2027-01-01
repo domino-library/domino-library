@@ -163,8 +163,8 @@ TYPED_TEST_P(RmDomTest, bugFix_rmEvReleasesRecycledCapacity)
     // soakReuseDom records every new name until the next SetUp. That recorder is not Domino state.
     auto* const hook = Domino::newEvHook_forUt;
     Domino::newEvHook_forUt = nullptr;
-    const bool trace0 = traceOn_;
-    traceOn_ = false;  // SmartLog keeps TRC text; this check is about Domino capacity
+    const bool trace0 = mt_traceOn_;
+    mt_traceOn_ = false;  // SmartLog keeps TRC text; this check is about Domino capacity
 
     constexpr int nPrev = 512;
     constexpr int nWarm = 2;
@@ -190,7 +190,7 @@ TYPED_TEST_P(RmDomTest, bugFix_rmEvReleasesRecycledCapacity)
     for (int round = nWarm; round < nWarm + nRound; ++round)
         cycle(round);
     const auto heap1 = heapBytes();
-    traceOn_ = trace0;
+    mt_traceOn_ = trace0;
     Domino::newEvHook_forUt = hook;
 
     EXPECT_LE(heap1, heap0 + 64 * 1024)

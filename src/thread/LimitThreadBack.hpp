@@ -14,7 +14,7 @@
 //       . if buffer full (rare): fail the coming task's strand (simple)
 //       . overload can be external (cpu/mem/network/disk/..), internal (thread/strand/..), or mixed
 //     . usr can end/abort an accepted strand
-//     * on ThreadBack/time-cost only: real painpoint, most & common
+//     * on MT_ThreadBack/time-cost only: real painpoint, most & common
 //     * max all SW qualities eg: refactorable, extensible, maintainable, readable, low coupling & high cohesion
 //   . usr cost:
 //     . 0-cost-overhead:
@@ -28,8 +28,8 @@
 //   * max usr-value/usr-cost
 //
 // - how:
-//   . eg: LimitThreadBack<ThPoolBack> / LimitThreadBack<AsyncBack>
-//     . LimitThreadBack focuses on limit, ThPoolBack/AsyncBack focus on unlimit
+//   . eg: LimitThreadBack<MT_ThPoolBack> / LimitThreadBack<MT_AsyncBack>
+//     . LimitThreadBack focuses on limit, MT_ThPoolBack/MT_AsyncBack focus on unlimit
 //   . main thread only
 //   . class Strand: lifetime
 //   . if can tolerate failed strand, larger aMaxFly -> more resrc efficiency
@@ -144,7 +144,7 @@ void LimitThreadBack<aBackType>::fillFromBuf_() noexcept
         auto task = buf_.front().lock();
         buf_.pop_front();
         if (!task)  continue;  // rm invalid tasks (eg Strand over)
-        aBackType::newTask_(std::move(task->entryFN_), std::move(task->backFN_), UniLog::defaultUniLog_);
+        aBackType::newTask_(std::move(task->mt_entryFN_), std::move(task->backFN_), UniLog::defaultUniLog_);
     }
 }
 

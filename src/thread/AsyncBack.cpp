@@ -15,7 +15,7 @@ using namespace std;
 namespace rlib
 {
 // ***********************************************************************************************
-AsyncBack::AsyncBack(size_t aReserve)
+MT_AsyncBack::MT_AsyncBack(size_t aReserve)
 {
     try {
         if (aReserve == 0 || aReserve > RESERVE_ASYNC)
@@ -26,20 +26,20 @@ AsyncBack::AsyncBack(size_t aReserve)
         nReserve_ = aReserve;
         fut_backFN_S_.reserve(aReserve);  // capacity only; no task is started
     } catch(...) {  // GCOVR_EXCL_START ut can't cover this branch; rare but safer
-        EMG("(AsyncBack) Except=%s when reserving aReserve=%zu", mt_exceptInfo(), aReserve);
+        EMG("(MT_AsyncBack) Except=%s when reserving aReserve=%zu", mt_exceptInfo(), aReserve);
         throw;
     }  // GCOVR_EXCL_STOP
 }
 
 // ***********************************************************************************************
-AsyncBack::~AsyncBack() noexcept
+MT_AsyncBack::~MT_AsyncBack() noexcept
 {
     if (const auto n = fut_backFN_S_.size())
-        WRN("(AsyncBack) discard nFut=" << n);
+        WRN("(MT_AsyncBack) discard nFut=" << n);
 }
 
 // ***********************************************************************************************
-size_t AsyncBack::hdlDoneFut(UniLog& oneLog) noexcept
+size_t MT_AsyncBack::hdlDoneFut(UniLog& oneLog) noexcept
 {
     size_t nHandledFut = 0;
     const auto nDoneFut = mt_nDoneFut_.load(memory_order_acquire);  // ensure visibility of producer's writes
@@ -63,10 +63,10 @@ size_t AsyncBack::hdlDoneFut(UniLog& oneLog) noexcept
 
             SafePtrOver<void> ret;
             try { ret = task.mt_future_.get(); }
-            catch(...) { ERR("(AsyncBack) entryFN() except=" << mt_exceptInfo()); }
+            catch(...) { ERR("(MT_AsyncBack) entryFN() except=" << mt_exceptInfo()); }
 
             try { task.backFN_(SafePtr<void>(std::move(ret))); }  // crossed
-            catch(...) { ERR("(AsyncBack) backFN() except=" << mt_exceptInfo()); }
+            catch(...) { ERR("(MT_AsyncBack) backFN() except=" << mt_exceptInfo()); }
         }
         else
             ++i;
@@ -76,14 +76,14 @@ size_t AsyncBack::hdlDoneFut(UniLog& oneLog) noexcept
 }
 
 // ***********************************************************************************************
-SafePtrOver<void> AsyncBack::mt_thMain_(MT_SafeThEntryFN mt_aEntryFN, std::atomic<size_t>& mt_nDoneFut) noexcept
+SafePtrOver<void> MT_AsyncBack::mt_thMain_(MT_SafeThEntryFN aEntryFN, std::atomic<size_t>& mt_nDoneFut) noexcept
 {
     SafePtrOver<void> ret;
-    try { ret = mt_aEntryFN(); }
+    try { ret = aEntryFN(); }
     catch(...) {
-        EMG("(AsyncBack) entryFN() except=%s", mt_exceptInfo());
+        EMG("(MT_AsyncBack) entryFN() except=%s", mt_exceptInfo());
     }
-    mt_aEntryFN = nullptr;  // early release captured function
+    aEntryFN = nullptr;  // early release captured function
 
     mt_nDoneFut.fetch_add(1, std::memory_order_release);  // sync with consumer's acquire
     mt_pingMainTH();
@@ -91,7 +91,7 @@ SafePtrOver<void> AsyncBack::mt_thMain_(MT_SafeThEntryFN mt_aEntryFN, std::atomi
 }
 
 // ***********************************************************************************************
-void AsyncBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLog&) noexcept
+void MT_AsyncBack::newTask_(MT_SafeThEntryFN aEntryFN, UsrBackFN aBackFN, UniLog&) noexcept
 {
     try {
         // PRE: newTaskOK() passed a valid entry and aBackFN.
@@ -102,10 +102,10 @@ void AsyncBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLog
         if (fut_backFN_S_.size() == fut_backFN_S_.capacity())
             fut_backFN_S_.reserve(fut_backFN_S_.size() * 2 + 1);
         // Launch before moving aBackFN. A throw here still owns the callback.
-        auto launched = async(launch::async, &AsyncBack::mt_thMain_, std::move(mt_aEntryFN), std::ref(mt_nDoneFut_));
+        auto launched = async(launch::async, &MT_AsyncBack::mt_thMain_, std::move(aEntryFN), std::ref(mt_nDoneFut_));
         fut_backFN_S_.push_back(MT_AsyncTaskInfo{std::move(aBackFN), std::move(launched)});
     } catch(...) {  // reserve or async() failed before a task was kept
-        EMG("(AsyncBack) except=%s to create new thread!!!", mt_exceptInfo());
+        EMG("(MT_AsyncBack) except=%s to create new thread!!!", mt_exceptInfo());
         failBack_(aBackFN);  // null = the launch failed
     }
 }

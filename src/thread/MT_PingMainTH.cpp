@@ -16,13 +16,13 @@ alignas(64) MT_Notifier mt_g_notifMainTH;
 // ***********************************************************************************************
 std::thread::id mt_getMainTH() noexcept
 {
-    static const auto s_mainTH = []
+    static const auto s_mtMainTH = []
     {
         const auto id = std::this_thread::get_id();  // 1st caller is fixed as the logical main
         INF("(MainTH) 1st call, set current thread as the 1 & ONLY logical-main-thread=" << id);
         return id;
     }();
-    return s_mainTH;
+    return s_mtMainTH;
 }
 
 // ***********************************************************************************************

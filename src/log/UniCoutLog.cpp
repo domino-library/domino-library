@@ -19,27 +19,27 @@ namespace
 // one FILE* for the process. Never swapped. Not closed here: a TRC during static
 // destruction still has a live stream, and libc flushes it after that.
 // Switching the destination is dup2 under flockfile (the same lock fwrite takes).
-std::FILE* openTrcFile_() noexcept
+std::FILE* mt_openTrcFile_() noexcept
 {
     const int fd = ::dup(STDOUT_FILENO);
     if (fd < 0)  // GCOVR_EXCL_BR_LINE dup fails only when the fd table is full
     {
-        EMG("(UniCoutLog) TRC dup(stdout) failed");
+        EMG("(MT_UniCoutLog) TRC dup(stdout) failed");
         return nullptr;  // GCOVR_EXCL_LINE
     }
     std::FILE* fp = ::fdopen(fd, "a");
     if (fp == nullptr)  // GCOVR_EXCL_BR_LINE fdopen fails only after dup, same exhaustion
     {
-        EMG("(UniCoutLog) TRC fdopen failed");
+        EMG("(MT_UniCoutLog) TRC fdopen failed");
         ::close(fd);  // GCOVR_EXCL_LINE
     }
     return fp;
 }
 
-std::FILE* trcFile_() noexcept
+std::FILE* mt_trcFile_() noexcept
 {
-    static std::FILE* const fp = openTrcFile_();
-    return fp;
+    static std::FILE* const s_mtFP = mt_openTrcFile_();
+    return s_mtFP;
 }
 }  // namespace
 
@@ -47,10 +47,10 @@ namespace rlib
 {
 
 // ***********************************************************************************************
-bool UniCoutLog::redirectTrcOK_(const char* aPath) noexcept
+bool MT_UniCoutLog::mt_redirectTrcOK_(const char* aPath) noexcept
 {
-    std::FILE* fp = trcFile_();
-    if (fp == nullptr) return false;  // GCOVR_EXCL_BR_LINE openTrcFile_ failed at startup
+    std::FILE* fp = mt_trcFile_();
+    if (fp == nullptr) return false;  // GCOVR_EXCL_BR_LINE mt_openTrcFile_ failed at startup
 
     const int fd = (aPath == nullptr)
         ? ::dup(STDOUT_FILENO)
@@ -71,54 +71,54 @@ bool UniCoutLog::redirectTrcOK_(const char* aPath) noexcept
     return ok;
 }
 
-void UniCoutLog::flushTrc_() noexcept
+void MT_UniCoutLog::mt_flushTrc_() noexcept
 {
-    if (std::FILE* fp = trcFile_()) std::fflush(fp);  // GCOVR_EXCL_BR_LINE null only if openTrcFile_ failed
+    if (std::FILE* fp = mt_trcFile_()) std::fflush(fp);  // GCOVR_EXCL_BR_LINE null only if mt_openTrcFile_ failed
 }
 
 // ***********************************************************************************************
-UniCoutLog::Line UniCoutLog::oneLog() noexcept
+MT_UniCoutLog::Line MT_UniCoutLog::oneLog() noexcept
 {
-    Line line;  // locks coutMutex_() before reading out_; lock lives until the caller's << chain ends
+    Line line;  // locks coutMutex_() before reading mt_out_; lock lives until the caller's << chain ends
     try {
-        ++nLogLine_;  // ut only
+        ++mt_nLogLine_;  // ut only
         line << "c[" << mt_timestamp() << ' ' << ULN_DEFAULT << '/';
     } catch(...) {}
     return line;
 }
 
 // ***********************************************************************************************
-bool UniCoutLog::setLogFileOK(const string& aFileName) noexcept
+bool MT_UniCoutLog::mt_setLogFileOK(const string& aFileName) noexcept
 {
-    std::lock_guard<std::recursive_mutex> guard(coutMutex_());  // out_/file_ swap races with oneLog()
+    std::lock_guard<std::recursive_mutex> guard(coutMutex_());  // mt_out_/mt_file_ swap races with oneLog()
     try {
         if (aFileName.empty())
         {
-            if (! redirectTrcOK_(nullptr))  // GCOVR_EXCL_BR_LINE same fd-table failure as redirectTrcOK_
+            if (! mt_redirectTrcOK_(nullptr))  // GCOVR_EXCL_BR_LINE same fd-table failure as mt_redirectTrcOK_
             {
-                EMG("(UniCoutLog) can't restore TRC to stdout");
+                EMG("(MT_UniCoutLog) can't restore TRC to stdout");
                 return false;  // GCOVR_EXCL_LINE
             }
-            cout << "INF(UniCoutLog): switch to cout" << endl;
-            out_ = &std::cout;
-            if (file_.is_open()) file_.close();  // safe: dump buf; no fd leak
+            cout << "INF(MT_UniCoutLog): switch to cout" << endl;
+            mt_out_ = &std::cout;
+            if (mt_file_.is_open()) mt_file_.close();  // safe: dump buf; no fd leak
             return true;
         }
 
         ofstream newFile(aFileName, ios::app);
-        if (! newFile || ! redirectTrcOK_(aFileName.c_str()))  // redirect not called when newFile failed
+        if (! newFile || ! mt_redirectTrcOK_(aFileName.c_str()))  // redirect not called when newFile failed
         {
-            cout << "ERR(UniCoutLog): can't open log file " << aFileName << endl;
+            cout << "ERR(MT_UniCoutLog): can't open log file " << aFileName << endl;
             return false;
         }
 
-        cout << "INF(UniCoutLog): switch to log file " << aFileName << endl;
-        file_ = std::move(newFile);
-        out_ = &file_;
+        cout << "INF(MT_UniCoutLog): switch to log file " << aFileName << endl;
+        mt_file_ = std::move(newFile);
+        mt_out_ = &mt_file_;
         return true;
     } catch (...)
     {
-        EMG("(UniCoutLog) except=%s when open log file=%s", mt_exceptInfo(), aFileName.c_str());
+        EMG("(MT_UniCoutLog) except=%s when open log file=%s", mt_exceptInfo(), aFileName.c_str());
         return false;
     }
 }
@@ -127,14 +127,14 @@ bool UniCoutLog::setLogFileOK(const string& aFileName) noexcept
 // - TRC(): mt_formatTRC (thread_local) + fwrite to the private FILE*
 // - MT safe : yes. Does not take coutMutex_() (that lock would put TRC back on the slow path).
 //   . fwrite: faster than ostream::write on 300K calls (507ms -> 260ms)
-//   . FILE* is stable. setLogFileOK dup2's under flockfile, which fwrite also takes.
-void UniCoutLog::trcPrintf(const char* fmt, ...) noexcept
+//   . FILE* is stable. mt_setLogFileOK dup2's under flockfile, which fwrite also takes.
+void MT_UniCoutLog::trcPrintf(const char* fmt, ...) noexcept
 {
     va_list ap;
     va_start(ap, fmt);
     auto [buf, n] = mt_formatTRC(fmt, ap);
     va_end(ap);
-    if (std::FILE* fp = trcFile_()) std::fwrite(buf, 1, size_t(n), fp);  // GCOVR_EXCL_BR_LINE null only if openTrcFile_ failed
+    if (std::FILE* fp = mt_trcFile_()) std::fwrite(buf, 1, size_t(n), fp);  // GCOVR_EXCL_BR_LINE null only if mt_openTrcFile_ failed
 }
 
 // ***********************************************************************************************
@@ -146,9 +146,9 @@ void UniCoutLog::trcPrintf(const char* fmt, ...) noexcept
 static const bool kSyncOff = (std::ios::sync_with_stdio(false), true);
 
 // ***********************************************************************************************
-UniCoutLog              UniCoutLog::defaultUniLog_;
-std::atomic<size_t>     UniCoutLog::nLogLine_ = 0;
-std::ostream*           UniCoutLog::out_ = &std::cout;
-std::ofstream           UniCoutLog::file_;
+MT_UniCoutLog        MT_UniCoutLog::defaultUniLog_;
+std::atomic<size_t>  MT_UniCoutLog::mt_nLogLine_ = 0;
+std::ostream*        MT_UniCoutLog::mt_out_ = &std::cout;
+std::ofstream        MT_UniCoutLog::mt_file_;
 
 }  // namespaces

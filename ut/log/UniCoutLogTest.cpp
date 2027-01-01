@@ -21,7 +21,7 @@
 #include <vector>
 
 #define UNI_LOG_TEST UniCoutLogTest
-#define UNI_LOG      UniCoutLog
+#define UNI_LOG      MT_UniCoutLog
 #include "UniLogTest.hpp"
 
 // ***********************************************************************************************
@@ -33,12 +33,12 @@ TEST_F(UniCoutLogTest, setFileOK_writeAndRestore)
     std::remove(fname.c_str());
 
     // switch to file
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fname));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
     INF("hello file");
-    ASSERT_GT(UniCoutLog::logLen(), 0u);
+    ASSERT_GT(MT_UniCoutLog::logLen(), 0u);
 
     // verify file has content (INF doesn't flush by design -> flush explicitly before read)
-    UniCoutLog::file_.flush();
+    MT_UniCoutLog::mt_file_.flush();
     {
         std::ifstream fin(fname);
         ASSERT_TRUE(fin.good());
@@ -48,58 +48,58 @@ TEST_F(UniCoutLogTest, setFileOK_writeAndRestore)
     }
 
     // dumpAll_forUt restores to cout
-    UniCoutLog::dumpAll_forUt();
+    MT_UniCoutLog::dumpAll_forUt();
     INF("hello cout again");
-    ASSERT_GT(UniCoutLog::logLen(), 0u) << "REQ: can still log after restore";
+    ASSERT_GT(MT_UniCoutLog::logLen(), 0u) << "REQ: can still log after restore";
 
     std::remove(fname.c_str());
 }
 
-TEST_F(UniCoutLogTest, setLogFileOK_emptyName_switchToCout)
+TEST_F(UniCoutLogTest, mt_setLogFileOK_emptyName_switchToCout)
 {
     // first switch to file
     const std::string fname = "ut_log_empty_test.log";
     std::remove(fname.c_str());
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fname));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
 
     // empty name → switch back to cout
-    ASSERT_TRUE(UniCoutLog::setLogFileOK("")) << "REQ: empty name = switch to cout";
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK("")) << "REQ: empty name = switch to cout";
     INF("back to cout");
-    ASSERT_GT(UniCoutLog::logLen(), 0u) << "REQ: can log after switch to cout";
+    ASSERT_GT(MT_UniCoutLog::logLen(), 0u) << "REQ: can log after switch to cout";
 
     std::remove(fname.c_str());
 }
 
 // - switch back to cout must release(flush+close) the previous log file handle,
 //   else buffered INF data lingers unflushed & the OS fd leaks until next file switch
-TEST_F(UniCoutLogTest, setLogFileOK_switchToCout_releasesFileHandle)
+TEST_F(UniCoutLogTest, mt_setLogFileOK_switchToCout_releasesFileHandle)
 {
     const std::string fname = "ut_log_release_test.log";
     std::remove(fname.c_str());
 
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fname));
-    ASSERT_TRUE(UniCoutLog::file_.is_open()) << "REQ: file open after switch to file";
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
+    ASSERT_TRUE(MT_UniCoutLog::mt_file_.is_open()) << "REQ: file open after switch to file";
 
-    ASSERT_TRUE(UniCoutLog::setLogFileOK("")) << "REQ: empty name = switch to cout";
-    EXPECT_FALSE(UniCoutLog::file_.is_open())
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK("")) << "REQ: empty name = switch to cout";
+    EXPECT_FALSE(MT_UniCoutLog::mt_file_.is_open())
         << "REQ: switch to cout flushes & closes the file (no dangling open handle)";
 
     std::remove(fname.c_str());
 }
 // - idempotent switch to cout while no file is open (default state) must be a safe no-op
-TEST_F(UniCoutLogTest, setLogFileOK_switchToCout_whenAlreadyCout_noop)
+TEST_F(UniCoutLogTest, mt_setLogFileOK_switchToCout_whenAlreadyCout_noop)
 {
-    ASSERT_FALSE(UniCoutLog::file_.is_open()) << "precond: default state = cout, no file open";
+    ASSERT_FALSE(MT_UniCoutLog::mt_file_.is_open()) << "precond: default state = cout, no file open";
 
-    ASSERT_TRUE(UniCoutLog::setLogFileOK("")) << "REQ: switch to cout is OK even when already cout";
-    EXPECT_FALSE(UniCoutLog::file_.is_open()) << "REQ: stays closed, no spurious open";
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK("")) << "REQ: switch to cout is OK even when already cout";
+    EXPECT_FALSE(MT_UniCoutLog::mt_file_.is_open()) << "REQ: stays closed, no spurious open";
 
     INF("still cout");
-    ASSERT_GT(UniCoutLog::logLen(), 0u) << "REQ: can still log after idempotent switch to cout";
+    ASSERT_GT(MT_UniCoutLog::logLen(), 0u) << "REQ: can still log after idempotent switch to cout";
 }
 
 // stdout is not a tty under make/CI, so the line-buffered restore never runs unless we lend it a pty
-TEST_F(UniCoutLogTest, setLogFileOK_ttyStdout_lineBuffered)
+TEST_F(UniCoutLogTest, mt_setLogFileOK_ttyStdout_lineBuffered)
 {
     struct Fd
     {
@@ -134,19 +134,19 @@ TEST_F(UniCoutLogTest, setLogFileOK_ttyStdout_lineBuffered)
     {
         Stdout back(slave.fd);
         ASSERT_GE(back.saved, 0);
-        ASSERT_TRUE(UniCoutLog::setLogFileOK("")) << "REQ: tty stdout keeps TRC line-buffered";
+        ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK("")) << "REQ: tty stdout keeps TRC line-buffered";
     }
-    ASSERT_TRUE(UniCoutLog::setLogFileOK("")) << "REQ: TRC follows stdout back off the pty";
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK("")) << "REQ: TRC follows stdout back off the pty";
 }
 
-TEST_F(UniCoutLogTest, setLogFileOK_badPath_fail)
+TEST_F(UniCoutLogTest, mt_setLogFileOK_badPath_fail)
 {
-    ASSERT_FALSE(UniCoutLog::setLogFileOK("/nonexistent_dir_12345/impossible.log"))
+    ASSERT_FALSE(MT_UniCoutLog::mt_setLogFileOK("/nonexistent_dir_12345/impossible.log"))
         << "REQ: bad path returns false";
 
     // should still log to cout (unchanged)
     INF("still cout");
-    ASSERT_GT(UniCoutLog::logLen(), 0u) << "REQ: can still log after failed setLogFileOK";
+    ASSERT_GT(MT_UniCoutLog::logLen(), 0u) << "REQ: can still log after failed mt_setLogFileOK";
 }
 
 // - end-to-end: TRC writes formatted trace to file, TRC-off produces nothing
@@ -154,18 +154,18 @@ TEST_F(UniCoutLogTest, TRC_endToEnd_fileOutput_and_traceOff)
 {
     struct RestoreTrace
     {
-        bool saved = traceOn_;
-        RestoreTrace() { traceOn_ = true; }
-        ~RestoreTrace() { traceOn_ = saved; }
+        bool saved = mt_traceOn_;
+        RestoreTrace() { mt_traceOn_ = true; }
+        ~RestoreTrace() { mt_traceOn_ = saved; }
     };
     RestoreTrace restoreTrace;
     const std::string fname = "ut_trc_test.log";
     std::remove(fname.c_str());
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fname));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
 
     // TRC-on: trace appears in file
     TRC("event %s id=%d", "setPrev", 42);
-    UniCoutLog::forceSaveAll_forUt();
+    MT_UniCoutLog::forceSaveAll_forUt();
     {
         std::ifstream fin(fname);
         std::string content((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
@@ -175,9 +175,9 @@ TEST_F(UniCoutLogTest, TRC_endToEnd_fileOutput_and_traceOff)
 
     // TRC-off: no additional output
     const auto sizeBefore = std::ifstream(fname, std::ios::ate).tellg();
-    traceOn_ = false;
+    mt_traceOn_ = false;
     TRC("should not appear %d", 99);
-    UniCoutLog::forceSaveAll_forUt();
+    MT_UniCoutLog::forceSaveAll_forUt();
     const auto sizeAfter = std::ifstream(fname, std::ios::ate).tellg();
     EXPECT_EQ(sizeBefore, sizeAfter) << "REQ: TRC-off produces no output";
 
@@ -189,12 +189,12 @@ TEST_F(UniCoutLogTest, TRC_longMessage_truncatedToFile)
 {
     const std::string fname = "ut_trc_trunc.log";
     std::remove(fname.c_str());
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fname));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
 
     // 300-char payload exceeds internal buf[256]
     const std::string longMsg(300, 'Z');
     TRC("%s", longMsg.c_str());
-    UniCoutLog::forceSaveAll_forUt();
+    MT_UniCoutLog::forceSaveAll_forUt();
 
     std::ifstream fin(fname);
     std::string line;
@@ -244,9 +244,9 @@ TEST(StrCoutFSLTest, forceSave_thenMoreWrites_outputAll)
 
 TEST_F(UniCoutLogTest, soak_dual_forceSave_flushes)
 {
-    UniCoutLog::dropAllBuf_forUt();    // SmartLog dual; cout has no buf
-    UniCoutLog::forceSaveAll_forUt();  // flush cout + trc FILE*; abort() keeps neither
-    UniCoutLog::rawDumpAll_forUt();    // Die() must not touch cout's buf
+    MT_UniCoutLog::dropAllBuf_forUt();    // SmartLog dual; cout has no buf
+    MT_UniCoutLog::forceSaveAll_forUt();  // flush cout + trc FILE*; abort() keeps neither
+    MT_UniCoutLog::rawDumpAll_forUt();    // Die() must not touch cout's buf
 }
 
 #define MT_SAFE
@@ -365,9 +365,9 @@ TEST_F(UniCoutLogTest, hid_insideInfArgument_returns)
     EXPECT_NE(cap.buf.str().find("MARK-NEST"), std::string::npos) << "REQ: that HID was not compiled out";
 }
 
-// - one thread INF while another switches out_ between cout and a file
+// - one thread INF while another switches mt_out_ between cout and a file
 // - yield is outside coutMutex_(), so sw can take the lock under valgrind
-TEST_F(UniCoutLogTest, setLogFileOK_whileInf_fileLinesWhole)
+TEST_F(UniCoutLogTest, mt_setLogFileOK_whileInf_fileLinesWhole)
 {
     const std::string fname = "ut_log_switch_race.log";
     std::remove(fname.c_str());
@@ -390,10 +390,10 @@ TEST_F(UniCoutLogTest, setLogFileOK_whileInf_fileLinesWhole)
         while (!go.load()) std::this_thread::yield();
         for (int i = 0; i < 20; ++i)
         {
-            EXPECT_TRUE(UniCoutLog::setLogFileOK(fname));
-            const auto n = UniCoutLog::logLen();
-            while (UniCoutLog::logLen() == n) std::this_thread::yield();  // one INF while out_ is the file
-            EXPECT_TRUE(UniCoutLog::setLogFileOK(""));
+            EXPECT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
+            const auto n = MT_UniCoutLog::logLen();
+            while (MT_UniCoutLog::logLen() == n) std::this_thread::yield();  // one INF while mt_out_ is the file
+            EXPECT_TRUE(MT_UniCoutLog::mt_setLogFileOK(""));
             std::this_thread::yield();
         }
         stop.store(true);
@@ -402,7 +402,7 @@ TEST_F(UniCoutLogTest, setLogFileOK_whileInf_fileLinesWhole)
     go.store(true);
     inf.join();
     sw.join();
-    EXPECT_TRUE(UniCoutLog::setLogFileOK("")) << "REQ: back to cout, file flushed";
+    EXPECT_TRUE(MT_UniCoutLog::mt_setLogFileOK("")) << "REQ: back to cout, file flushed";
 
     std::ifstream fin(fname);
     const std::string text((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
@@ -438,7 +438,7 @@ TEST_F(UniCoutLogTest, trc_threads_eachLineWhole)
 {
     const std::string fname = "ut_trc_race.log";
     std::remove(fname.c_str());
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fname));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
 
     constexpr int nThread = 4;
     std::atomic<int> ready{0};
@@ -459,8 +459,8 @@ TEST_F(UniCoutLogTest, trc_threads_eachLineWhole)
     go.store(true);
     for (auto& t : th)
         t.join();
-    UniCoutLog::forceSaveAll_forUt();
-    EXPECT_TRUE(UniCoutLog::setLogFileOK(""));
+    MT_UniCoutLog::forceSaveAll_forUt();
+    EXPECT_TRUE(MT_UniCoutLog::mt_setLogFileOK(""));
 
     std::ifstream fin(fname);
     const std::string text((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
@@ -495,10 +495,10 @@ TEST_F(UniCoutLogTest, trc_whileSetLogFile_eachLineWhole)
         while (!go.load()) std::this_thread::yield();
         for (int i = 0; i < 20; ++i)
         {
-            EXPECT_TRUE(UniCoutLog::setLogFileOK(fname));
+            EXPECT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
             const auto n = nTrc.load();
             while (nTrc.load() < n + 2) std::this_thread::yield();  // a TRC that started after the switch
-            EXPECT_TRUE(UniCoutLog::setLogFileOK(""));
+            EXPECT_TRUE(MT_UniCoutLog::mt_setLogFileOK(""));
         }
         stop.store(true);
     });
@@ -506,7 +506,7 @@ TEST_F(UniCoutLogTest, trc_whileSetLogFile_eachLineWhole)
     go.store(true);
     trc.join();
     sw.join();
-    UniCoutLog::forceSaveAll_forUt();
+    MT_UniCoutLog::forceSaveAll_forUt();
 
     std::ifstream fin(fname);
     const std::string text((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
@@ -519,11 +519,11 @@ TEST_F(UniCoutLogTest, TRC_followsSwitch_fileThenCout)
 {
     const std::string fname = "ut_trc_follow.log";
     std::remove(fname.c_str());
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fname));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
     TRC("%s", "IN-FILE");  // still buffered; the switch below must flush it
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(""));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(""));
     TRC("%s", "IN-COUT");
-    UniCoutLog::forceSaveAll_forUt();
+    MT_UniCoutLog::forceSaveAll_forUt();
 
     std::ifstream fin(fname);
     const std::string text((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
@@ -539,11 +539,11 @@ TEST_F(UniCoutLogTest, TRC_followsSwitch_fileToFile)
     const std::string fileB = "ut_trc_follow_b.log";
     std::remove(fileA.c_str());
     std::remove(fileB.c_str());
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fileA));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fileA));
     TRC("%s", "IN-A");
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fileB));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fileB));
     TRC("%s", "IN-B");
-    UniCoutLog::forceSaveAll_forUt();
+    MT_UniCoutLog::forceSaveAll_forUt();
 
     std::ifstream finA(fileA);
     const std::string textA((std::istreambuf_iterator<char>(finA)), std::istreambuf_iterator<char>());
@@ -596,7 +596,7 @@ TEST_F(UniCoutLogTest, wrn_flushesToFile)
 {
     const std::string fname = "ut_log_wrn_flush.log";
     std::remove(fname.c_str());
-    ASSERT_TRUE(UniCoutLog::setLogFileOK(fname));
+    ASSERT_TRUE(MT_UniCoutLog::mt_setLogFileOK(fname));
     WRN("MARK-WRN");
 
     std::ifstream fin(fname);
@@ -604,7 +604,7 @@ TEST_F(UniCoutLogTest, wrn_flushesToFile)
     std::getline(fin, line);
     EXPECT_NE(line.find("MARK-WRN"), std::string::npos) << "REQ: WRN flush makes the line readable";
 
-    EXPECT_TRUE(UniCoutLog::setLogFileOK(""));
+    EXPECT_TRUE(MT_UniCoutLog::mt_setLogFileOK(""));
     std::remove(fname.c_str());
 }
 
@@ -624,26 +624,26 @@ TEST_F(UniCoutLogTest, bugFix_coutFailure_swallowed)
     std::cout.exceptions(std::ios::badbit);
     try { std::cout.setstate(std::ios::badbit); }
     catch (const std::ios_base::failure&) {}
-    cout_ascii("x");
-    EXPECT_FALSE(UniCoutLog::setLogFileOK("")) << "REQ: a throwing cout does not escape setLogFileOK";
+    mt_cout_ascii("x");
+    EXPECT_FALSE(MT_UniCoutLog::mt_setLogFileOK("")) << "REQ: a throwing cout does not escape mt_setLogFileOK";
     std::cout.exceptions(std::ios::goodbit);
     std::cout.clear();
-    EXPECT_TRUE(UniCoutLog::setLogFileOK("")) << "REQ: cout works again after the failure is cleared";
+    EXPECT_TRUE(MT_UniCoutLog::mt_setLogFileOK("")) << "REQ: cout works again after the failure is cleared";
 }
 
 // A control char sets preC. The next printable char is pushed onto its own line.
 TEST_F(UniCoutLogTest, coutAscii_controlThenPrintable_breaksLine)
 {
     CoutCapture cap;
-    cout_ascii("a\nb");
-    cout_ascii("a\rb");
+    mt_cout_ascii("a\nb");
+    mt_cout_ascii("a\rb");
     std::cout.flush();
     const auto text = cap.buf.str();
     EXPECT_NE(text.find("a[`a'}\nb"), std::string::npos) << text;
     EXPECT_NE(text.find("a[`d'}\nb"), std::string::npos) << text;
 }
 
-// cout_ascii writes cout. oneLog() holds coutMutex_ for the whole line. Both must share that lock.
+// mt_cout_ascii writes cout. oneLog() holds coutMutex_ for the whole line. Both must share that lock.
 TEST_F(UniCoutLogTest, bugFix_coutAscii_otherThread_withOneLog)
 {
     std::atomic<bool> go{false};
@@ -651,7 +651,7 @@ TEST_F(UniCoutLogTest, bugFix_coutAscii_otherThread_withOneLog)
     {
         while (!go.load()) std::this_thread::yield();
         for (int i = 0; i < 200; ++i)
-            cout_ascii("worker\n");
+            mt_cout_ascii("worker\n");
     });
     go.store(true);
     for (int i = 0; i < 200; ++i)

@@ -7,7 +7,7 @@
 // ***********************************************************************************************
 // - VALUE/why:
 //   . align with MsgSelf since all "msg" shall queue in MsgSelf
-//   . viaMsgSelf() out of ThreadBack so ThreadBack can standalone without MsgSelf
+//   . viaMsgSelf() out of MT_ThreadBack so MT_ThreadBack can standalone without MsgSelf
 //   . same for MsgSelf
 //   . avoid block main thread
 //

@@ -57,7 +57,7 @@ struct SoakIterListener : testing::EmptyTestEventListener
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) \
     || __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
 // Die() skips gtest and may still hold TSan's lock. no cout, no mutex, no malloc.
-// UniCoutLog's rawDump is empty: cout's buf needs the lock, so an INF tail can be lost.
+// MT_UniCoutLog's rawDump is empty: cout's buf needs the lock, so an INF tail can be lost.
 // WRN/ERR already flushed. OnTestProgramEnd clears this; LSan Die() is at exit.
 [[maybe_unused]] static const bool s_sanDieReg =
     isSoak() && (__sanitizer_set_death_callback([] {

@@ -107,10 +107,10 @@ struct UtInitObjAnywhere : public UniLog, public Test
             EXPECT_TRUE(ObjAnywhere::emplaceObjOK(make_ptr<MaxNofreeDom>   (uniLogName()), *this))
                 << "REQ: init MaxNofreeDom";
 
-            EXPECT_TRUE(ObjAnywhere::newObjOK<AsyncBack >()) << "REQ: init AsyncBack";
-            EXPECT_TRUE(ObjAnywhere::newObjOK<ThPoolBack>()) << "REQ: init ThPoolBack";
-            EXPECT_TRUE(ObjAnywhere::newObjOK<LimitThreadBack<ThPoolBack>>()) << "REQ: init LimitThreadBack<ThPoolBack>";
-            EXPECT_TRUE(ObjAnywhere::newObjOK<LimitThreadBack<AsyncBack>>()) << "REQ: init LimitThreadBack<AsyncBack>";
+            EXPECT_TRUE(ObjAnywhere::newObjOK<MT_AsyncBack >()) << "REQ: init MT_AsyncBack";
+            EXPECT_TRUE(ObjAnywhere::newObjOK<MT_ThPoolBack>()) << "REQ: init MT_ThPoolBack";
+            EXPECT_TRUE(ObjAnywhere::newObjOK<LimitThreadBack<MT_ThPoolBack>>()) << "REQ: init LimitThreadBack<MT_ThPoolBack>";
+            EXPECT_TRUE(ObjAnywhere::newObjOK<LimitThreadBack<MT_AsyncBack>>()) << "REQ: init LimitThreadBack<MT_AsyncBack>";
         }
 
         // - example how main() callback MsgSelf to handle all msgs

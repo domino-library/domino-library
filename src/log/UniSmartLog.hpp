@@ -123,7 +123,7 @@ using UniLog = UniSmartLog;
 //   . TRC is static -> always writes to defaultUniLog_ (DEFAULT), not per-instance LogName
 //   . INF/WRN/ERR use oneLog() -> writes to instance's LogName
 #undef TRC
-#define TRC(...) do { if (rlib::traceOn_) rlib::UniSmartLog::trcPrintf(__VA_ARGS__); } while(0)
+#define TRC(...) do { if (rlib::mt_traceOn_) rlib::UniSmartLog::trcPrintf(__VA_ARGS__); } while(0)
 
 // ***********************************************************************************************
 // YYYY-MM-DD  Who       v)Modification Description

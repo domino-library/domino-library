@@ -12,11 +12,11 @@ namespace rlib
 // ***********************************************************************************************
 SafePtrOver<void> MT_SafeThEntryFN::operator()()
 {
-    auto mt_fnWithArgs = std::move(mt_fnWithArgs_);  // one-shot: move the fn out, so a second call ret empty
-    if (!mt_fnWithArgs)
+    auto fnWithArgs = std::move(mt_fnWithArgs_);  // one-shot: move the fn out, so a second call ret empty
+    if (!fnWithArgs)
         return {};
-    auto ret = mt_fnWithArgs->mt_call();
-    mt_fnWithArgs.reset();  // drop entry args before the return's detachWeak sees their owners
+    auto ret = fnWithArgs->mt_call();
+    fnWithArgs.reset();  // drop entry args before the return's detachWeak sees their owners
     if (!ret)
         return {};
     auto fresh = ret.detachWeak();

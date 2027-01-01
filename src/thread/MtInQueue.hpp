@@ -11,8 +11,8 @@
 //   . high performance by pop-cache
 //
 // - why:
-//   . multi-thread msg into MtInQueue, main thread read & handle (so call "In"Queue)
-//     . "Out"Queue is not clear: eg main thread can write socket directly w/o block or via ThreadBack
+//   . multi-thread msg into MT_InQueue, main thread read & handle (so call "In"Queue)
+//     . "Out"Queue is not clear: eg main thread can write socket directly w/o block or via MT_ThreadBack
 //   . fetch() in the middle of the queue is not common, let class simple (eg std::queue than list)
 //   . cache_: if mt_pushOK() heavily, cache_ avoid ~all mutex from pop()
 //
@@ -20,7 +20,7 @@
 //   . mt_queue_
 //
 // - class safe: true
-//   . MtInQueue is for normal/most scenario, may NOK for high throughput, etc
+//   . MT_InQueue is for normal/most scenario, may NOK for high throughput, etc
 //   . not limit queue size as std lib, usr responds for safety
 // ***********************************************************************************************
 #pragma once
@@ -41,10 +41,10 @@ namespace rlib
 using EleHdlr = std::function<void(SafePtr<void>)>;  // main thread: the cross is over
 
 // ***********************************************************************************************
-class MtInQueue
+class MT_InQueue
 {
 public:
-    ~MtInQueue() noexcept;  // noexcept like most interfaces, explicit is safer to usr than implicit!!!
+    ~MT_InQueue() noexcept;  // noexcept like most interfaces, explicit is safer to usr than implicit!!!
 
     // - SafePtrOver only: the sender cannot keep a SafePtr or a SafeWeak of this object
     // - queue keeps SafePtrOver; main-thread hdlr gets SafePtr<void>(std::move(over))
@@ -90,7 +90,7 @@ public:
 
 // ***********************************************************************************************
 template<class aEleType>
-bool MtInQueue::mt_pushOK(SafePtrOver<aEleType>&& aEle) noexcept
+bool MT_InQueue::mt_pushOK(SafePtrOver<aEleType>&& aEle) noexcept
 {
     static_assert(!std::is_void_v<aEleType>,
         "(MtQ) aEleType can't be void: its lastType is the type before erasure");
@@ -124,7 +124,7 @@ bool MtInQueue::mt_pushOK(SafePtrOver<aEleType>&& aEle) noexcept
 
 // ***********************************************************************************************
 template<class aEleType>
-SafePtrOver<aEleType> MtInQueue::pop() noexcept
+SafePtrOver<aEleType> MT_InQueue::pop() noexcept
 {
     static_assert(!std::is_void_v<aEleType>,
         "(MtQ) aEleType can't be void: its lastType is the type before erasure");
@@ -145,7 +145,7 @@ SafePtrOver<aEleType> MtInQueue::pop() noexcept
 
 // ***********************************************************************************************
 template<class aEleType>
-bool MtInQueue::setHdlrOK(EleHdlr aHdlr) noexcept
+bool MT_InQueue::setHdlrOK(EleHdlr aHdlr) noexcept
 {
     static_assert(!std::is_void_v<aEleType>,
         "(MtQ) aEleType can't be void: its lastType is the type before erasure");
@@ -178,7 +178,7 @@ bool MtInQueue::setHdlrOK(EleHdlr aHdlr) noexcept
 // ***********************************************************************************************
 // - REQ: can provide different impl w/o usr code impact
 // - REQ: MT safe
-MtInQueue& mt_getQ() noexcept;
+MT_InQueue& mt_getQ() noexcept;
 
 }  // namespace
 // ***********************************************************************************************
@@ -188,7 +188,7 @@ MtInQueue& mt_getQ() noexcept;
 // 2022-08-18  CSZ       - replace CppLog by UniLog
 // 2022-11-23  CSZ       - rm since no need
 // 2023-08-23  CSZ       - re-add since potential need
-// 2023-08-24  CSZ       2)MtQueue -> MtInQueue
+// 2023-08-24  CSZ       2)MtQueue -> MT_InQueue
 // 2023-09-08  CSZ       - store Ele with its hash_code
 // 2023-09-18  CSZ       - support main thread wait() instead of keeping pop()
 // 2023-10-26  CSZ       - replace mt_notifyFn_() by mt_pingMainTH()

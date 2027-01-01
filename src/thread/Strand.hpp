@@ -57,9 +57,9 @@ private:
     struct Task
     {
         Task(MT_SafeThEntryFN aEntry, UsrBackFN aBack) noexcept
-            : entryFN_(std::move(aEntry)), backFN_(std::move(aBack)) {}
+            : mt_entryFN_(std::move(aEntry)), backFN_(std::move(aBack)) {}
 
-        MT_SafeThEntryFN entryFN_;
+        MT_SafeThEntryFN mt_entryFN_;
         UsrBackFN        backFN_;
     };
 
