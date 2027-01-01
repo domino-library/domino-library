@@ -9,7 +9,7 @@
 // - why/req:
 //   . usr value:
 //     * when overloaded, reject a new service so accepted ones can finish
-//       . a service is a Strand; newTaskOK() is a Strand of one task
+//       . a service is a Strand
 //       . keep handling or buffering accepted strands' tasks (FIFO); reject new and failed strands'
 //       . if buffer full (rare): fail the coming task's strand (simple)
 //       . overload can be external (cpu/mem/network/disk/..), internal (thread/strand/..), or mixed
@@ -33,6 +33,11 @@
 //   . main thread only
 //   . class Strand: lifetime
 //   . if can tolerate failed strand, larger aMaxFly -> more resrc efficiency
+//   . perf ~100x slower than aBackType thread gets Task directly from buf_
+//     . cur way: aBackType thread done -> ping main thread -> main thread fillFromBuf_() -> aBackType thread get Task
+//     . it ensures main thread order/simple/safe: eg ~Strand need not lock for buf_/Task
+//     . it ensures "all logic in main thread"
+//     . ~100x = ~30us extra cost/task, hope Task itself costs much more so can ignore this
 // ***********************************************************************************************
 #pragma once
 
@@ -52,16 +57,14 @@ class LimitThreadBack : private aBackType, private Strand::Host
 {
 public:
     // - aMaxFly: fly cap, also aBackType's nMaxFly. 0 or above aBackType default -> that default
-    //   . at most aMaxFly normal strands. A full cap also rejects a new service
+    //   . at most aMaxFly strands. A full cap also rejects a new service
     // - aMaxBuf: queued tasks. 0 or > MAX_BUF -> MAX_BUF
     //   . suggest aMaxFly * avg-task-per-strand: less waste with more strands
     LimitThreadBack();
     explicit LimitThreadBack(size_t aMaxFly, size_t aMaxBuf = MAX_BUF);
     ~LimitThreadBack() noexcept;
 
-    [[nodiscard]] Strand tryStartStrand() noexcept;      // normal strand
-    template<class aUsrEntryFN, class... aEntryArgPack>  // solo-task Strand
-    [[nodiscard]] bool newTaskOK(aUsrEntryFN, UsrBackFN, aEntryArgPack&&...) noexcept;
+    [[nodiscard]] Strand tryStartStrand() noexcept;
 
     void outerOverload(bool aOn) noexcept { outerOverload_ = aOn; }
     [[nodiscard]] bool isOverload() const noexcept;
@@ -124,7 +127,7 @@ LimitThreadBack<aBackType>::~LimitThreadBack() noexcept
         WRN("(LimitThreadBack) discard nBuf=" << nBuf());
 
     if (hostLink_)
-        hostLink_->host_ = nullptr;
+        hostLink_->host_ = nullptr;  // simply broadcast to all Strands
 }
 
 // ***********************************************************************************************
@@ -153,9 +156,8 @@ template<class aBackType>
 size_t LimitThreadBack<aBackType>::hdlDoneFut(UniLog& oneLog) noexcept
 {
     fillFromBuf_();  // opt: do not wait for backFN
-    const size_t n = aBackType::hdlDoneFut(oneLog);
+    return aBackType::hdlDoneFut(oneLog);
     // no need fillFromBuf_() here: main thread task is not time-cost
-    return n;
 }
 
 // ***********************************************************************************************
@@ -207,16 +209,6 @@ void LimitThreadBack<aBackType>::newTask_(Strand& aStrand, MT_SafeThEntryFN aEnt
         aStrand.tasks_.pop_back();
         failBack_(back);
     }  // GCOVR_EXCL_STOP
-}
-
-// ***********************************************************************************************
-template<class aBackType>
-template<class aUsrEntryFN, class... aEntryArgPack>
-bool LimitThreadBack<aBackType>::newTaskOK(aUsrEntryFN aEntryFN, UsrBackFN aBackFN,
-    aEntryArgPack&&... aEntryArg) noexcept
-{
-    return tryStartStrand().newTaskOK(std::move(aEntryFN), std::move(aBackFN),
-        std::forward<aEntryArgPack>(aEntryArg)...);
 }
 
 // ***********************************************************************************************

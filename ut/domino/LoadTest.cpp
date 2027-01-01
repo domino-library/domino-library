@@ -277,6 +277,7 @@ template<class aDom, class aBack> struct LoadTest
     // Shared with the process. Leave it idle for the next case.
     SPtr<LimitThreadBack<aBack>> back_;
     SPtr<LimitThreadBack<aBack>> sharedBack_;  // process limiter, while failed/buf uses its own
+    Strand sharedStrand_{};
     std::vector<Plan_> plan_;  // before file_: SFile holds a pointer into this
     std::vector<std::unique_ptr<SFile>> file_;
     std::vector<std::string> attrReady_;
@@ -655,6 +656,7 @@ template<class aDom, class aBack> struct LoadTest
                 drainAll_();
             }
         }
+        sharedStrand_ = {};
         done_.reset();
         drainAll_();
         if (dom_)
@@ -840,7 +842,9 @@ template<class aDom, class aBack> struct LoadTest
     {
         if (nSharedPost_ != 0)
             return;
-        ASSERT_TRUE(back_->newTaskOK(loadStrandTask_, viaMsgSelf([this](SafePtr<void> aRet) {
+        sharedStrand_ = back_->tryStartStrand();
+        ASSERT_FALSE(sharedStrand_.invalid());
+        ASSERT_TRUE(sharedStrand_.newTaskOK(loadStrandTask_, viaMsgSelf([this](SafePtr<void> aRet) {
             // The task is posted with a success argument. An empty result is a real failure,
             // and waiting for the stall timeout would hide it.
             ASSERT_TRUE(dom_);
@@ -848,6 +852,7 @@ template<class aDom, class aBack> struct LoadTest
             // enShared is already true. Linking now is a subscriber that arrives after it.
             ASSERT_EQ(1u, dom_->setState({{enShared, true}}));
             ASSERT_TRUE(linkPrep_(lateShare_));
+            sharedStrand_ = {};
         }), 1, 0));
         ++nSharedPost_;
     }

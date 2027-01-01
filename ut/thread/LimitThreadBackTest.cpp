@@ -151,27 +151,6 @@ TYPED_TEST(LimitThreadBackTest, GOLD_normalStrand_moveExtendsLife)
     EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_) << "REQ: tasks done";
 }
 
-TYPED_TEST(LimitThreadBackTest, soloStrand)
-{
-    LimitThreadBack<TypeParam> limiter(1);
-    ASSERT_TRUE (limiter.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1))) << "REQ: task implicitly starts solo strand";
-
-    auto payload = make_over<bool>(true);
-    auto returnPayload = [](SafePtrOver<bool> aPayload) { return aPayload; };
-    ASSERT_FALSE(limiter.newTaskOK(returnPayload, noteBack(this->doneTasks_, 2), std::move(payload)))
-        << "REQ: diff solo strand -> reject";
-    ASSERT_TRUE(payload) << "REQ: refusal leaves arg with caller";
-
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1}), this->doneTasks_) << "REQ: exe 1st solo strand OK";
-
-    // 3rd solo strand:
-    ASSERT_TRUE(limiter.newTaskOK(returnPayload, noteBack(this->doneTasks_, 2), std::move(payload)))
-        << "REQ: 1st solo done -> retry with same arg OK";
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({1, 2}), this->doneTasks_);
-}
-
 TYPED_TEST(LimitThreadBackTest, GOLD_juxtapositionTasks_avoidReentry)
 {
     LimitThreadBack<TypeParam> limiter{};
@@ -418,18 +397,13 @@ TYPED_TEST(LimitThreadBackTest, buf_full_special)
     ASSERT_FALSE(s2.newTaskOK(quickEntry, noteBack(this->doneTasks_, 21))) << "REQ: buf full -> reject normal strand";
     ASSERT_TRUE (s2.invalid()) << "REQ: fail -> invalid strand";
 
-    ASSERT_FALSE(limiter.newTaskOK(quickEntry, noteBack(this->doneTasks_, 01))) << "REQ: buf full -> reject solo strand";
-
     g_blockEntryFlag_1 = false;
     mainJoinAll(limiter);
     std::sort(this->doneTasks_.begin(), this->doneTasks_.end());
     EXPECT_EQ(std::vector<int>({11, 12, 13, 14}), this->doneTasks_) << "REQ: not exe rejected tasks";
 
     ASSERT_TRUE(s2.invalid()) << "REQ: fail always";
-    ASSERT_FALSE(s2.newTaskOK(quickEntry, noteBack(this->doneTasks_, 22))) << "REQ: reject failednormal strand";
-    ASSERT_TRUE(limiter.newTaskOK(quickEntry, noteBack(this->doneTasks_, 02))) << "REQ: each solo strand is independent";
-    mainJoinAll(limiter);
-    EXPECT_EQ(std::vector<int>({11, 12, 13, 14, 02}), this->doneTasks_) << "REQ: not exe rejected tasks";
+    ASSERT_FALSE(s2.newTaskOK(quickEntry, noteBack(this->doneTasks_, 22))) << "REQ: reject failed strand";
 }
 
 TYPED_TEST(LimitThreadBackTest, forbid_unlimited_tasks)  // hidden buf full
@@ -577,7 +551,7 @@ TYPED_TEST(LimitThreadBackTest, limiter_die_before_strands)
 // ***********************************************************************************************
 TYPED_TEST(LimitThreadBackTest, GOLD_limit_only_in_LimitThreadBack)
 {
-    TypeParam raw(1);  // same cap as soloStrand
+    TypeParam raw(1);
     ASSERT_TRUE(raw.newTaskOK(quickEntry, noteBack(this->doneTasks_, 1)));
     ASSERT_TRUE(raw.newTaskOK(quickEntry, noteBack(this->doneTasks_, 2)));
     EXPECT_EQ(2u, raw.nFut()) << "REQ: aBackType always accepts, leaving limits to LimitThreadBack";
