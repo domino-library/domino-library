@@ -15,8 +15,8 @@
 // * one quo aggregate per subDest, as in concludeFnc(): all-in means the files are done
 //   after sig; otherwise they take a strand again for the remaining work.
 //   . sig releases its strand before that decision, so a 500-file subDest cannot fill the cap of 100
-// * one shared file: the first subscriber starts the only task; a busy subscriber waits;
-//   one subscriber arrives after it is done and is told immediately
+// * one shared file: the first subscriber starts the only task on its own strand; a busy
+//   subscriber waits; one subscriber arrives after it is done and is told immediately
 // * half of the attr inputs are already waiting; each turn feeds a small shuffled batch, with pongs
 //   . attr 0 stays false until its link samples it, so one dep-first survives a slow pool
 //   . success must see both orders: input already true when the attr link is made, and the link
@@ -295,7 +295,7 @@ template<class aDom, class aBack> struct LoadTest
     std::array<size_t, 4> nKind_{};
     std::array<uint8_t, nSub> complete_{};  // 1: quo0 all true, no second strand
     size_t schedAt_ = 0;
-    size_t nLive_ = 0;
+    size_t nLive_ = 0;     // held strands: admitted files plus the shared file
     size_t nLiveMax_ = 0;
     size_t nClosed_ = 0;
     size_t nAdmitted_ = 0;
@@ -656,7 +656,7 @@ template<class aDom, class aBack> struct LoadTest
                 drainAll_();
             }
         }
-        sharedStrand_ = {};
+        dropShared_();
         done_.reset();
         drainAll_();
         if (dom_)
@@ -838,12 +838,28 @@ template<class aDom, class aBack> struct LoadTest
         }
     }
 
+    void holdLive_()
+    {
+        ++nLive_;
+        if (nLive_ > nLiveMax_)
+            nLiveMax_ = nLive_;
+    }
+
+    void dropShared_()
+    {
+        if (sharedStrand_.invalid())
+            return;
+        sharedStrand_ = {};
+        --nLive_;
+    }
+
     void shareReq_()
     {
         if (nSharedPost_ != 0)
             return;
         sharedStrand_ = back_->tryStartStrand();
         ASSERT_FALSE(sharedStrand_.invalid());
+        holdLive_();
         ASSERT_TRUE(sharedStrand_.newTaskOK(loadStrandTask_, viaMsgSelf([this](SafePtr<void> aRet) {
             // The task is posted with a success argument. An empty result is a real failure,
             // and waiting for the stall timeout would hide it.
@@ -852,7 +868,7 @@ template<class aDom, class aBack> struct LoadTest
             // enShared is already true. Linking now is a subscriber that arrives after it.
             ASSERT_EQ(1u, dom_->setState({{enShared, true}}));
             ASSERT_TRUE(linkPrep_(lateShare_));
-            sharedStrand_ = {};
+            dropShared_();
         }), 1, 0));
         ++nSharedPost_;
     }
@@ -1156,9 +1172,7 @@ typename LoadTest<aDom, aBack>::SFile::Admit_ LoadTest<aDom, aBack>::SFile::open
         return Admit_::NoSlot;
     const bool phase2 = phase_ == Phase_::Waiting;
     ++ut_->nAdmitted_;
-    ++ut_->nLive_;
-    if (ut_->nLive_ > ut_->nLiveMax_)
-        ut_->nLiveMax_ = ut_->nLive_;
+    ut_->holdLive_();
     if (!phase2) {
         const auto pick = plan_->useB_ ? enFile("pickB", sub_, file_) : enFile("pickA", sub_, file_);
         if (ut_->dom_->setState({{enFile("open", sub_, file_), true}, {pick, true}}) != 2u) {
