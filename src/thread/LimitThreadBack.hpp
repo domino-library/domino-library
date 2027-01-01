@@ -154,7 +154,7 @@ size_t LimitThreadBack<aBackType>::hdlDoneFut(UniLog& oneLog) noexcept
 {
     fillFromBuf_();  // opt: do not wait for backFN
     const size_t n = aBackType::hdlDoneFut(oneLog);
-    fillFromBuf_();  // opt
+    // no need fillFromBuf_() here: main thread task is not time-cost
     return n;
 }
 

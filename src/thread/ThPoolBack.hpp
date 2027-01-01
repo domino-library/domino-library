@@ -46,7 +46,7 @@ public:
 
     using ThreadBack::newTaskOK;  // fn, back, args...
     [[nodiscard]] size_t hdlDoneFut(UniLog& = UniLog::defaultUniLog_) noexcept override;
-    [[nodiscard]] size_t nFly() const noexcept;
+    [[nodiscard]] size_t nFly() const noexcept { return nIn_ - mt_nDone_.load(std::memory_order_acquire); }  // no mutex
     [[nodiscard]] size_t nFut() const noexcept override { return nIn_; }
     [[nodiscard]] size_t nMaxFly() const noexcept { return thPool_.size(); }
 
@@ -76,6 +76,7 @@ private:
     mutable std::mutex  mt_mutex_;
     std::condition_variable  mt_qCv_;
     size_t  nIn_ = 0;  // main thread only: accepted, backFN not yet run
+    std::atomic<size_t>  mt_nDone_ = 0;  // == mt_doneQ_.size(); written only under mt_mutex_; min block main thread
     std::atomic<bool>  mt_stopAllTH_ = false;
 
     // -------------------------------------------------------------------------------------------

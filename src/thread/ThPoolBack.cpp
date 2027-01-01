@@ -52,6 +52,7 @@ void ThPoolBack::clean_() noexcept
     mt_taskQ_.clear();
     mt_doneQ_.clear();
     nIn_ = 0;
+    mt_nDone_ = 0;
 }
 
 // ***********************************************************************************************
@@ -59,10 +60,14 @@ size_t ThPoolBack::hdlDoneFut(UniLog& oneLog) noexcept
 {
     // Snapshot: a backFN that submits more work must not keep this call draining forever.
     // list's default ctor does not allocate, and swap does not throw.
+    if (mt_nDone_.load(std::memory_order_acquire) == 0)
+        return 0;  // no mutex; later completion will ping
+
     list<MT_ThTaskInfo_> done;
     {
         lock_guard lock(mt_mutex_);
         done.swap(mt_doneQ_);
+        mt_nDone_ = 0;
     }
 
     size_t nHandled = 0;
@@ -111,6 +116,7 @@ void ThPoolBack::mt_threadMain_() noexcept
         {
             lock_guard lock(mt_mutex_);
             mt_doneQ_.splice(mt_doneQ_.end(), mine);  // no alloc & except - safer & simpler
+            mt_nDone_ = mt_doneQ_.size();
         }
         mt_pingMainTH();  // always ping, or may wait long under low load
     }
@@ -137,13 +143,6 @@ void ThPoolBack::newTask_(MT_SafeThEntryFN mt_aEntryFN, UsrBackFN aBackFN, UniLo
         EMG("(ThPoolBack) except=%s in newTaskOK", mt_exceptInfo());
         failBack_(aBackFN);
     }  // GCOVR_EXCL_STOP
-}
-
-// ***********************************************************************************************
-size_t ThPoolBack::nFly() const noexcept
-{
-    std::lock_guard lock(mt_mutex_);
-    return nIn_ - mt_doneQ_.size();  // total - done != (mt_taskQ_.size() = queued)
 }
 
 }  // namespace
